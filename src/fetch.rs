@@ -17,6 +17,12 @@ const INDEX_MEDIA_TYPES: &[&str] = &[
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
 ];
+
+#[allow(deprecated)]
+fn rustls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum LayerFormat {
     Tar,
@@ -56,9 +62,7 @@ impl RegistryClient {
                 .tls_config(
                     TlsConfig::builder()
                         .root_certs(RootCerts::PlatformVerifier)
-                        .unversioned_rustls_crypto_provider(Arc::new(
-                            rustls::crypto::ring::default_provider(),
-                        ))
+                        .unversioned_rustls_crypto_provider(Arc::new(rustls_provider()))
                         .build(),
                 )
                 .build()
@@ -74,9 +78,7 @@ impl RegistryClient {
                 .tls_config(
                     TlsConfig::builder()
                         .root_certs(RootCerts::new_with_certs(&[root_cert]))
-                        .unversioned_rustls_crypto_provider(Arc::new(
-                            rustls::crypto::ring::default_provider(),
-                        ))
+                        .unversioned_rustls_crypto_provider(Arc::new(rustls_provider()))
                         .build(),
                 )
                 .build()
@@ -97,7 +99,7 @@ impl RegistryClient {
         let is_manifest_saved = storage
             .is_manifest_saved(&fetched_manifest.digest, repair)
             .with_context(|| {
-                format!("failed to verify manifest for {}", &fetched_manifest.digest)
+                format!("failed to verify manifest for {}", fetched_manifest.digest)
             })?;
 
         if is_manifest_saved && !repair {

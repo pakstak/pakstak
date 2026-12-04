@@ -2,13 +2,12 @@ use rcgen::generate_simple_self_signed;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::collections::{HashMap, VecDeque};
-use std::io;
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use touche::{Body, Response, Server, StatusCode};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct MockRequest {
@@ -37,15 +36,61 @@ impl MockResponse {
         self
     }
 
-    fn into_response(self) -> Response<Body> {
-        let mut response = Response::builder()
-            .status(StatusCode::from_u16(self.status).unwrap())
-            .header("Connection", "close");
+    fn write_to(self, writer: &mut impl Write) -> io::Result<()> {
+        write!(
+            writer,
+            "HTTP/1.1 {} {}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            self.status,
+            reason_phrase(self.status),
+            self.body.len()
+        )?;
         for (name, value) in self.headers {
-            response = response.header(name, value);
+            write!(writer, "{name}: {value}\r\n")?;
         }
-        response.body(self.body.into()).unwrap()
+        writer.write_all(b"\r\n")?;
+        writer.write_all(&self.body)
     }
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ => "Unknown",
+    }
+}
+
+fn serve_connection(
+    mut stream: impl io::Read + Write,
+    response: MockResponse,
+) -> io::Result<MockRequest> {
+    let mut reader = BufReader::new(&mut stream);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts.next().unwrap_or_default().to_owned();
+    let path = request_parts.next().unwrap_or_default().to_owned();
+    let mut headers = HashMap::new();
+
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+
+    response.write_to(reader.get_mut())?;
+    reader.get_mut().flush()?;
+    Ok(MockRequest {
+        method,
+        path,
+        headers,
+    })
 }
 
 pub(super) struct MockServer {
@@ -68,16 +113,15 @@ impl MockServer {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certificate.signing_key.serialize_der(),
         ));
-        let tls_config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![CertificateDer::from(certificate_der.clone())],
-                    private_key,
-                )
-                .unwrap();
+        let tls_config = ServerConfig::builder_with_provider(Arc::new(super::rustls_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(certificate_der.clone())],
+                private_key,
+            )
+            .unwrap();
         let tls_config = Arc::new(tls_config);
 
         let responses = Arc::new(Mutex::new(VecDeque::<MockResponse>::new()));
@@ -104,35 +148,16 @@ impl MockServer {
             }
         });
         let thread = thread::spawn(move || {
-            Server::builder()
-                .from_connections(connections)
-                .serve_single_thread(move |request: touche::Request<Body>| {
-                    let headers = request
-                        .headers()
-                        .iter()
-                        .map(|(name, value)| {
-                            (name.as_str().to_owned(), value.to_str().unwrap().to_owned())
-                        })
-                        .collect();
-                    recorded_requests.lock().unwrap().push_back(MockRequest {
-                        method: request.method().as_str().to_owned(),
-                        path: request
-                            .uri()
-                            .path_and_query()
-                            .map_or_else(|| request.uri().path(), |path| path.as_str())
-                            .to_owned(),
-                        headers,
-                    });
-                    Ok::<_, std::convert::Infallible>(
-                        queued_responses
-                            .lock()
-                            .unwrap()
-                            .pop_front()
-                            .expect("no response configured for request")
-                            .into_response(),
-                    )
-                })
-                .unwrap();
+            for mut connection in connections {
+                let response = queued_responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("no response configured for request");
+                let request = serve_connection(&mut connection, response)
+                    .expect("failed to serve mock HTTP request");
+                recorded_requests.lock().unwrap().push_back(request);
+            }
         });
 
         Self {

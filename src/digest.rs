@@ -128,7 +128,9 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
     }
 
     hex.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let hex_byte = std::str::from_utf8(pair)
                 .map_err(|error| format!("hex digest is not valid UTF-8: {error}"))?;

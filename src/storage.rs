@@ -261,14 +261,14 @@ impl StorageMutable {
             remove_dir_all_writable(&storage.temporary_path).with_context(|| {
                 format!(
                     "failed to remove temporary directory {}",
-                    &storage.temporary_path.display()
+                    storage.temporary_path.display()
                 )
             })?;
         }
         fs::create_dir_all(&storage.temporary_path).with_context(|| {
             format!(
                 "failed to create temporary directory {}",
-                &storage.temporary_path.display()
+                storage.temporary_path.display()
             )
         })?;
 
