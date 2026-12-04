@@ -1,4 +1,4 @@
-use ring::digest;
+use aws_lc_rs::digest;
 use std::fmt::Write as _;
 use std::io::{self, Read};
 use thiserror::Error;

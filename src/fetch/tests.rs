@@ -206,7 +206,7 @@ fn fetch(
 fn sha256_digest(bytes: &[u8]) -> String {
     format!(
         "sha256:{}",
-        hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+        hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes).as_ref())
     )
 }
 
