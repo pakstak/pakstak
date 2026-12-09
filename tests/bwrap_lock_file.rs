@@ -65,7 +65,10 @@ fn wait_until_locked(child: &mut Child, file: &File, timeout: Duration) -> bool 
             if let Some(mut pipe) = child.stderr.take() {
                 pipe.read_to_string(&mut stderr).unwrap();
             }
-            panic!("bwrap exited before taking the lock: {status}; stderr: {stderr}");
+            panic!(
+                "bwrap exited before taking the lock: {}; stderr: {}",
+                status, stderr
+            );
         }
         thread::sleep(Duration::from_millis(10));
     }

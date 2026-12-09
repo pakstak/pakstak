@@ -93,7 +93,7 @@ impl RegistryClient {
     ) -> anyhow::Result<FetchedManifest> {
         let fetched_manifest = self
             .fetch_image_manifest(reference)
-            .with_context(|| format!("failed to fetch manifest for {reference}"))?;
+            .with_context(|| format!("failed to fetch manifest for {}", reference))?;
 
         let is_manifest_saved = storage
             .is_manifest_saved(&fetched_manifest.digest, repair)
@@ -157,9 +157,9 @@ impl RegistryClient {
         manifest_reference.specifier = Specifier::Digest(descriptor_digest.to_owned());
 
         self.fetch_manifest_bytes(&manifest_reference, MANIFEST_MEDIA_TYPES)
-            .with_context(|| format!("failed to fetch selected manifest {descriptor_digest}"))?
+            .with_context(|| format!("failed to fetch selected manifest {}", descriptor_digest))?
             .parse()
-            .with_context(|| format!("failed to parse selected manifest {descriptor_digest}"))
+            .with_context(|| format!("failed to parse selected manifest {}", descriptor_digest))
     }
 
     fn fetch_manifest_bytes(
@@ -179,7 +179,7 @@ impl RegistryClient {
             .call_get_with_auth_retry(&reference.registry, &path, |request| {
                 request.header("Accept", accept.as_str())
             })
-            .with_context(|| format!("registry request failed: GET {path}"))?;
+            .with_context(|| format!("registry request failed: GET {}", path))?;
         let media_type = ManifestMediaType::parse_headers(response.headers());
         let header_digest = response
             .headers()
@@ -193,12 +193,13 @@ impl RegistryClient {
         let (_, body) = response.into_parts();
         body.into_reader()
             .read_to_end(&mut bytes)
-            .with_context(|| format!("failed to read manifest response body from {path}"))?;
+            .with_context(|| format!("failed to read manifest response body from {}", path))?;
         digest::verify_bytes(&bytes, &header_digest)
-            .with_context(|| format!("failed to verify manifest digest {header_digest}"))?;
+            .with_context(|| format!("failed to verify manifest digest {}", header_digest))?;
         if let Specifier::Digest(requested_digest) = specifier {
-            digest::verify_bytes(&bytes, requested_digest)
-                .with_context(|| format!("failed to verify manifest digest {requested_digest}"))?;
+            digest::verify_bytes(&bytes, requested_digest).with_context(|| {
+                format!("failed to verify manifest digest {}", requested_digest)
+            })?;
         }
         Ok(ManifestBytes {
             bytes,
@@ -214,7 +215,7 @@ impl RegistryClient {
         expected_size: u64,
     ) -> anyhow::Result<impl Read> {
         let digest = reference.specifier.as_typeless_str();
-        let path = format!("/v2/{}/blobs/{digest}", reference.repository);
+        let path = format!("/v2/{}/blobs/{}", reference.repository, digest);
         eprintln!(
             "requesting layer {} ({} bytes) from {}",
             digest, expected_size, reference.registry
@@ -223,7 +224,7 @@ impl RegistryClient {
             .call_get_with_auth_retry(&reference.registry, &path, |request| {
                 request.header("Accept", accept)
             })
-            .with_context(|| format!("registry request failed: GET {path}"))?;
+            .with_context(|| format!("registry request failed: GET {}", path))?;
 
         let (_, body) = response.into_parts();
         Ok(BufReader::new(body.into_reader()))
@@ -249,16 +250,19 @@ impl RegistryClient {
                     .build()
                     .call()
                     .with_context(|| {
-                        format!("failed to fetch unauthorized registry response: GET {path}")
+                        format!(
+                            "failed to fetch unauthorized registry response: GET {}",
+                            path
+                        )
                     })?;
                 let token = auth::token_from_unauthorized(&self.agent, &unauthorized)
                     .with_context(|| {
-                        format!("failed to authenticate registry request: GET {path}")
+                        format!("failed to authenticate registry request: GET {}", path)
                     })?;
                 self.tokens.insert(registry.to_owned(), token);
                 configure(self.request_get(registry, path))
                     .call()
-                    .with_context(|| format!("authenticated registry request failed: GET {path}"))
+                    .with_context(|| format!("authenticated registry request failed: GET {}", path))
             }
             Err(error) => Err(error.into()),
         }
@@ -271,7 +275,7 @@ impl RegistryClient {
     ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
         let request = self.agent.get(registry_url(registry, path));
         match self.tokens.get(registry) {
-            Some(token) => request.header("Authorization", format!("Bearer {token}")),
+            Some(token) => request.header("Authorization", format!("Bearer {}", token)),
             None => request,
         }
     }
@@ -317,7 +321,7 @@ impl RegistryClient {
 }
 
 fn registry_url(registry: &str, path: &str) -> String {
-    format!("https://{registry}{path}")
+    format!("https://{}{}", registry, path)
 }
 
 #[cfg(test)]

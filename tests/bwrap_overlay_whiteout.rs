@@ -46,7 +46,7 @@ fn bwrap_overlay_honors_user_xattr_whiteout() {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        panic!("bwrap overlay did not hide whiteout target: {stderr}");
+        panic!("bwrap overlay did not hide whiteout target: {}", stderr);
     }
 }
 

@@ -10,7 +10,10 @@ pub fn prune(storage: &StorageMutable) -> anyhow::Result<()> {
     let removed_layers = prune_layers(storage, &used_layers)?;
     cleanup_layer_locks(storage)?;
 
-    eprintln!("pruned {removed_manifests} manifests and {removed_layers} layers");
+    eprintln!(
+        "pruned {} manifests and {} layers",
+        removed_manifests, removed_layers
+    );
 
     Ok(())
 }
@@ -23,7 +26,10 @@ fn read_used_manifests(storage: &StorageMutable) -> anyhow::Result<HashSet<Strin
             storage
                 .read_container_manifest_digest(&container)
                 .with_context(|| {
-                    format!("failed to read manifest digest for container `{container}`")
+                    format!(
+                        "failed to read manifest digest for container `{}`",
+                        container
+                    )
                 })
         })
         .collect()
@@ -37,7 +43,7 @@ fn read_used_layers(
     for manifest_digest in used_manifests {
         let manifest = storage
             .read_manifest(manifest_digest)
-            .with_context(|| format!("failed to read used manifest {manifest_digest}"))?;
+            .with_context(|| format!("failed to read used manifest {}", manifest_digest))?;
         used_layers.extend(manifest.layers.into_iter().map(|layer| layer.digest));
     }
     Ok(used_layers)
@@ -58,7 +64,7 @@ fn prune_manifests(
 
             storage
                 .remove_manifest(&manifest_digest)
-                .with_context(|| format!("failed to prune manifest {manifest_digest}"))?;
+                .with_context(|| format!("failed to prune manifest {}", manifest_digest))?;
             Ok(removed + 1)
         })
 }
@@ -76,20 +82,20 @@ fn prune_layers(storage: &StorageMutable, used_layers: &HashSet<String>) -> anyh
                 LayerLockResult::Acquired(layer_lock) => {
                     if let Err(error) = storage
                         .remove_layer(&layer_digest)
-                        .with_context(|| format!("failed to prune layer {layer_digest}"))
+                        .with_context(|| format!("failed to prune layer {}", layer_digest))
                         .and_then(|_| layer_lock.remove_file())
                     {
-                        eprintln!("failed to prune layer {layer_digest}: {error:#}");
+                        eprintln!("failed to prune layer {}: {:#}", layer_digest, error);
                         return Ok(removed);
                     }
                     Ok(removed + 1)
                 }
                 LayerLockResult::Failed => {
-                    eprintln!("failed to prune layer {layer_digest}: layer is locked");
+                    eprintln!("failed to prune layer {}: layer is locked", layer_digest);
                     Ok(removed)
                 }
                 LayerLockResult::Error(error) => {
-                    eprintln!("failed to prune layer {layer_digest}: {error:#}");
+                    eprintln!("failed to prune layer {}: {:#}", layer_digest, error);
                     Ok(removed)
                 }
             }
@@ -107,14 +113,20 @@ fn cleanup_layer_locks(storage: &StorageMutable) -> anyhow::Result<()> {
             LayerLockResult::Acquired(layer_lock) => {
                 if let Err(error) = layer_lock
                     .remove_file()
-                    .with_context(|| format!("failed to remove stale layer lock {layer_digest}"))
+                    .with_context(|| format!("failed to remove stale layer lock {}", layer_digest))
                 {
-                    eprintln!("failed to remove stale layer lock {layer_digest}: {error:#}");
+                    eprintln!(
+                        "failed to remove stale layer lock {}: {:#}",
+                        layer_digest, error
+                    );
                 }
             }
             LayerLockResult::Failed => {}
             LayerLockResult::Error(error) => {
-                eprintln!("failed to remove stale layer lock {layer_digest}: {error:#}");
+                eprintln!(
+                    "failed to remove stale layer lock {}: {:#}",
+                    layer_digest, error
+                );
             }
         }
     }
@@ -152,19 +164,20 @@ mod tests {
         fs::write(container_path.join("manifest_digest"), ACTIVE_MANIFEST).unwrap();
         fs::create_dir_all(&manifests_path).unwrap();
         fs::write(
-            manifests_path.join(format!("{ACTIVE_MANIFEST}.json")),
+            manifests_path.join(format!("{}.json", ACTIVE_MANIFEST)),
             format!(
                 "{{\"schemaVersion\":2,\"layers\":[{}]}}",
                 ACTIVE_LAYERS
                     .map(|digest| format!(
-                        "{{\"digest\":\"{digest}\",\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"size\":0}}"
+                        "{{\"digest\":\"{}\",\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"size\":0}}",
+                        digest
                     ))
                     .join(",")
             ),
         )
         .unwrap();
         fs::write(
-            manifests_path.join(format!("{UNUSED_MANIFEST}.json")),
+            manifests_path.join(format!("{}.json", UNUSED_MANIFEST)),
             b"{\"schemaVersion\":2,\"layers\":[]}",
         )
         .unwrap();
@@ -176,24 +189,26 @@ mod tests {
 
         assert!(
             manifests_path
-                .join(format!("{ACTIVE_MANIFEST}.json"))
+                .join(format!("{}.json", ACTIVE_MANIFEST))
                 .is_file()
         );
         assert!(
             !manifests_path
-                .join(format!("{UNUSED_MANIFEST}.json"))
+                .join(format!("{}.json", UNUSED_MANIFEST))
                 .exists()
         );
         for digest in ACTIVE_LAYERS {
             assert!(
                 layers_path.join(digest).is_dir(),
-                "prune removed layer {digest} referenced by the active container manifest"
+                "prune removed layer {} referenced by the active container manifest",
+                digest
             );
         }
         for digest in UNUSED_LAYERS {
             assert!(
                 !layers_path.join(digest).exists(),
-                "prune retained unused layer {digest}"
+                "prune retained unused layer {}",
+                digest
             );
         }
     }
@@ -255,21 +270,25 @@ mod tests {
         for digest in LOCKED_LAYER_DIGESTS {
             assert!(
                 layers_path.join(digest).is_dir(),
-                "prune removed locked layer {digest}"
+                "prune removed locked layer {}",
+                digest
             );
             assert!(
                 layer_locks_path.join(digest).is_file(),
-                "prune removed active lock file for {digest}"
+                "prune removed active lock file for {}",
+                digest
             );
         }
         for digest in FREE_LAYER_DIGESTS {
             assert!(
                 !layers_path.join(digest).exists(),
-                "prune retained unlocked layer {digest}"
+                "prune retained unlocked layer {}",
+                digest
             );
             assert!(
                 !layer_locks_path.join(digest).exists(),
-                "prune retained lock file for unlocked layer {digest}"
+                "prune retained lock file for unlocked layer {}",
+                digest
             );
         }
     }

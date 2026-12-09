@@ -13,16 +13,22 @@ pub fn repair(storage: &StorageMutable) -> anyhow::Result<()> {
         let manifest_digest = storage
             .read_container_manifest_digest(&container)
             .with_context(|| {
-                format!("failed to read manifest digest for container `{container}`")
+                format!(
+                    "failed to read manifest digest for container `{}`",
+                    container
+                )
             })?;
         let mut reference = storage
             .read_container_reference(&container)
-            .with_context(|| format!("failed to read reference for container `{container}`"))?;
+            .with_context(|| format!("failed to read reference for container `{}`", container))?;
         reference.specifier = Specifier::Digest(manifest_digest);
         client
             .fetch_image(storage, &reference, true)
             .with_context(|| {
-                format!("failed to repair container `{container}` from {reference}")
+                format!(
+                    "failed to repair container `{}` from {}",
+                    container, reference
+                )
             })?;
     }
 
@@ -33,10 +39,13 @@ pub fn repair(storage: &StorageMutable) -> anyhow::Result<()> {
         let manifest_digest = manifest_digest.context("failed to read cached manifest digest")?;
         let manifest_bytes = storage
             .read_manifest_bytes(&manifest_digest)
-            .with_context(|| format!("failed to check manifest {manifest_digest}"))?;
+            .with_context(|| format!("failed to check manifest {}", manifest_digest))?;
 
         if let Err(error) = digest::verify_bytes(&manifest_bytes, &manifest_digest) {
-            eprintln!("manifest {manifest_digest} failed verification: {error}");
+            eprintln!(
+                "manifest {} failed verification: {}",
+                manifest_digest, error
+            );
             invalid_manifests += 1;
             continue;
         };
@@ -44,7 +53,7 @@ pub fn repair(storage: &StorageMutable) -> anyhow::Result<()> {
         let manifest = match serde_json::from_slice::<ImageManifest>(&manifest_bytes) {
             Ok(manifest) => manifest,
             Err(error) => {
-                eprintln!("manifest {manifest_digest} failed parsing: {error}");
+                eprintln!("manifest {} failed parsing: {}", manifest_digest, error);
                 invalid_manifests += 1;
                 continue;
             }
@@ -53,8 +62,8 @@ pub fn repair(storage: &StorageMutable) -> anyhow::Result<()> {
         for layer in manifest.layers {
             if storage.get_layer_path(&layer.digest).is_none() {
                 eprintln!(
-                    "manifest {manifest_digest} references missing layer {}",
-                    layer.digest
+                    "manifest {} references missing layer {}",
+                    manifest_digest, layer.digest
                 );
                 missing_layers += 1;
             }
@@ -64,9 +73,11 @@ pub fn repair(storage: &StorageMutable) -> anyhow::Result<()> {
     if invalid_manifests > 0 || missing_layers > 0 {
         anyhow::bail!(
             "repair check found: \
-            {invalid_manifests} unused invalid manifests, \
-            {missing_layers} unused missing layers; \
-            to prune unused manifests and layers use `prune` command"
+            {} unused invalid manifests, \
+            {} unused missing layers; \
+            to prune unused manifests and layers use `prune` command",
+            invalid_manifests,
+            missing_layers
         );
     }
 

@@ -15,7 +15,7 @@ pub enum DigestError {
     InvalidFormat(String),
     #[error("unsupported digest algorithm `{0}`")]
     UnsupportedAlgorithm(String),
-    #[error("invalid digest `{digest}`: {reason}")]
+    #[error("invalid digest `{}`: {}", .digest, .reason)]
     InvalidHex { digest: String, reason: String },
     #[error(transparent)]
     VerificationFailed(#[from] VerificationFailed),
@@ -96,7 +96,7 @@ pub fn verify_bytes(bytes: &[u8], expected_digest: &str) -> Result<(), DigestErr
     let mut verifier = DigestVerifier::new(bytes, expected_digest)?;
     io::copy(&mut verifier, &mut io::sink()).map_err(|error| DigestError::InvalidHex {
         digest: expected_digest.to_string(),
-        reason: format!("failed to hash bytes: {error}"),
+        reason: format!("failed to hash bytes: {}", error),
     })?;
     verifier.verify().map_err(DigestError::from)
 }
@@ -111,11 +111,11 @@ fn algorithm(name: &str) -> Option<&'static digest::Algorithm> {
 }
 
 fn algorithm_name(algorithm: &'static digest::Algorithm) -> &'static str {
-    if std::ptr::eq(algorithm, &digest::SHA256) {
+    if algorithm == &digest::SHA256 {
         "sha256"
-    } else if std::ptr::eq(algorithm, &digest::SHA384) {
+    } else if algorithm == &digest::SHA384 {
         "sha384"
-    } else if std::ptr::eq(algorithm, &digest::SHA512) {
+    } else if algorithm == &digest::SHA512 {
         "sha512"
     } else {
         "unknown"
@@ -133,9 +133,9 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
         .iter()
         .map(|pair| {
             let hex_byte = std::str::from_utf8(pair)
-                .map_err(|error| format!("hex digest is not valid UTF-8: {error}"))?;
+                .map_err(|error| format!("hex digest is not valid UTF-8: {}", error))?;
             u8::from_str_radix(hex_byte, 16)
-                .map_err(|error| format!("invalid hex byte `{hex_byte}`: {error}"))
+                .map_err(|error| format!("invalid hex byte `{}`: {}", hex_byte, error))
         })
         .collect()
 }
@@ -144,7 +144,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     bytes
         .iter()
         .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
-            write!(&mut hex, "{byte:02x}").expect("writing to String cannot fail");
+            write!(&mut hex, "{:02x}", byte).expect("writing to String cannot fail");
             hex
         })
 }

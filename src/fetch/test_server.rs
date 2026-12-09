@@ -45,7 +45,7 @@ impl MockResponse {
             self.body.len()
         )?;
         for (name, value) in self.headers {
-            write!(writer, "{name}: {value}\r\n")?;
+            write!(writer, "{}: {}\r\n", name, value)?;
         }
         writer.write_all(b"\r\n")?;
         writer.write_all(&self.body)

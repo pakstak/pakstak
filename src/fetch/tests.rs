@@ -34,7 +34,7 @@ fn manifest_and_layer() {
     assert_eq!(manifest_request.method, "GET");
     assert_eq!(
         manifest_request.path,
-        format!("/v2/{REPOSITORY}/manifests/latest")
+        format!("/v2/{}/manifests/latest", REPOSITORY)
     );
     assert_eq!(
         manifest_request.headers.get("accept").map(String::as_str),
@@ -50,7 +50,7 @@ application/vnd.docker.distribution.manifest.v2+json"
     assert_eq!(layer_request.method, "GET");
     assert_eq!(
         layer_request.path,
-        format!("/v2/{REPOSITORY}/blobs/{layer_digest}")
+        format!("/v2/{}/blobs/{}", REPOSITORY, layer_digest)
     );
     assert_eq!(
         layer_request.headers.get("accept").map(String::as_str),
@@ -101,7 +101,7 @@ fn manifest_digest_mismatch(header_digest: Option<String>, requested_digest: Opt
     assert!(!storage.is_manifest_saved(mismatched_digest, false).unwrap());
     assert_eq!(
         server.read_request().unwrap().path,
-        format!("/v2/{REPOSITORY}/manifests/{requested_specifier}")
+        format!("/v2/{}/manifests/{}", REPOSITORY, requested_specifier)
     );
     assert!(server.read_request().is_none());
 }
@@ -195,7 +195,7 @@ fn fetch(
     specifier: Specifier,
 ) -> anyhow::Result<FetchedManifest> {
     let mut reference =
-        Reference::parse(&format!("{}/{REPOSITORY}:latest", server.authority())).unwrap();
+        Reference::parse(&format!("{}/{}:latest", server.authority(), REPOSITORY)).unwrap();
     reference.specifier = specifier;
     let mut client = RegistryClient::new_for_test(
         ureq::tls::Certificate::from_der(server.certificate_der()).to_owned(),
@@ -211,7 +211,7 @@ fn sha256_digest(bytes: &[u8]) -> String {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes.iter().map(|byte| format!("{:02x}", byte)).collect()
 }
 
 fn tar_layer(files: &[(&str, &[u8])]) -> Vec<u8> {

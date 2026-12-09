@@ -66,10 +66,10 @@ impl fmt::Display for Reference {
 
         match &self.specifier {
             Specifier::Digest(digest) => {
-                write!(formatter, "@{digest}")
+                write!(formatter, "@{}", digest)
             }
             Specifier::Tag(tag) => {
-                write!(formatter, ":{tag}")
+                write!(formatter, ":{}", tag)
             }
         }
     }

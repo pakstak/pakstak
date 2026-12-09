@@ -43,7 +43,7 @@ fn build_bwrap_command(
         .map(|(index, layer)| {
             Ok((
                 storage.create_layer_lock_file(&layer.digest)?,
-                format!("{LAYER_LOCKS_DIR}/{index}"),
+                format!("{}/{}", LAYER_LOCKS_DIR, index),
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -239,7 +239,8 @@ mod tests {
             .iter()
             .map(|digest| {
                 format!(
-                    "{{\"digest\":\"{digest}\",\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"size\":0}}"
+                    "{{\"digest\":\"{}\",\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"size\":0}}",
+                    digest
                 )
             })
             .collect::<Vec<_>>()
@@ -247,8 +248,8 @@ mod tests {
         fs::write(
             storage_path
                 .join("manifests")
-                .join(format!("{manifest_digest}.json")),
-            format!("{{\"schemaVersion\":2,\"layers\":[{layers}]}}"),
+                .join(format!("{}.json", manifest_digest)),
+            format!("{{\"schemaVersion\":2,\"layers\":[{}]}}", layers),
         )
         .unwrap();
 

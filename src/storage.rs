@@ -172,7 +172,7 @@ impl Storage {
 
     pub fn ensure_container_installed(&self, container: &str) -> anyhow::Result<()> {
         if !self.container_path(container).is_dir() {
-            anyhow::bail!("container {container} not installed");
+            anyhow::bail!("container {} not installed", container);
         }
 
         Ok(())
@@ -194,7 +194,7 @@ impl Storage {
 
         Ok(digest::verify_bytes(&manifest_bytes, digest)
             .inspect_err(|_| {
-                eprintln!("manifest {digest} failed digest verification");
+                eprintln!("manifest {} failed digest verification", digest);
             })
             .is_ok())
     }
@@ -212,7 +212,7 @@ impl Storage {
     }
 
     fn manifest_path(&self, digest: &str) -> PathBuf {
-        self.manifests_path().join(format!("{digest}.json"))
+        self.manifests_path().join(format!("{}.json", digest))
     }
 
     fn layers_path(&self) -> PathBuf {
@@ -434,13 +434,13 @@ impl StorageMutable {
     pub fn remove_manifest(&self, digest: &str) -> anyhow::Result<()> {
         let manifest_path = self.storage.manifest_path(digest);
         self.remove_file(&manifest_path, "manifest")
-            .with_context(|| format!("failed to remove manifest {digest}"))
+            .with_context(|| format!("failed to remove manifest {}", digest))
     }
 
     pub fn remove_layer(&self, digest: &str) -> anyhow::Result<()> {
         let layer_path = self.storage.layer_path(digest);
         self.remove_directory(&layer_path, "layer")
-            .with_context(|| format!("failed to remove layer {digest}"))
+            .with_context(|| format!("failed to remove layer {}", digest))
     }
 
     pub fn write_layer(
@@ -516,7 +516,8 @@ impl StorageMutable {
         if temporary_path.exists() {
             fs::remove_file(&temporary_path).with_context(|| {
                 format!(
-                    "failed to clear temporary {kind} file {}",
+                    "failed to clear temporary {} file {}",
+                    kind,
                     temporary_path.display()
                 )
             })?;
@@ -524,14 +525,16 @@ impl StorageMutable {
 
         fs::rename(path, &temporary_path).with_context(|| {
             format!(
-                "failed to move {kind} file {} to temporary path {}",
+                "failed to move {} file {} to temporary path {}",
+                kind,
                 path.display(),
                 temporary_path.display()
             )
         })?;
         fs::remove_file(&temporary_path).with_context(|| {
             format!(
-                "failed to remove temporary {kind} file {}",
+                "failed to remove temporary {} file {}",
+                kind,
                 temporary_path.display()
             )
         })
@@ -542,7 +545,8 @@ impl StorageMutable {
         if temporary_path.exists() {
             remove_dir_all_writable(&temporary_path).with_context(|| {
                 format!(
-                    "failed to clear temporary {kind} directory {}",
+                    "failed to clear temporary {} directory {}",
+                    kind,
                     temporary_path.display()
                 )
             })?;
@@ -550,14 +554,16 @@ impl StorageMutable {
 
         fs::rename(path, &temporary_path).with_context(|| {
             format!(
-                "failed to move {kind} directory {} to temporary path {}",
+                "failed to move {} directory {} to temporary path {}",
+                kind,
                 path.display(),
                 temporary_path.display()
             )
         })?;
         remove_dir_all_writable(&temporary_path).with_context(|| {
             format!(
-                "failed to remove temporary {kind} directory {}",
+                "failed to remove temporary {} directory {}",
+                kind,
                 temporary_path.display()
             )
         })
@@ -573,14 +579,15 @@ fn read_dir_entries(
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => {
             return Err(err)
-                .with_context(|| format!("failed to read {kind} directory {}", path.display()));
+                .with_context(|| format!("failed to read {} directory {}", kind, path.display()));
         }
     };
 
     Ok(entries.into_iter().flatten().map(move |entry| {
         entry.with_context(|| {
             format!(
-                "failed to read {kind} directory entry under {}",
+                "failed to read {} directory entry under {}",
+                kind,
                 path.display()
             )
         })
@@ -636,7 +643,8 @@ fn try_lock_layer_for_prune(file: &File) -> io::Result<()> {
 }
 
 fn remove_dir_all_writable(path: &Path) -> anyhow::Result<()> {
-    make_tree_writable(path)?;
+    make_tree_writable(path)
+        .with_context(|| format!("failed to make directory tree writable {}", path.display()))?;
     fs::remove_dir_all(path)
         .with_context(|| format!("failed to recursively remove directory {}", path.display()))
 }
@@ -748,7 +756,10 @@ fn extract_layer(
     output_dir: &Path,
 ) -> anyhow::Result<()> {
     let mut verifier = DigestVerifier::new(reader, expected_digest).with_context(|| {
-        format!("failed to initialize digest verifier for layer {expected_digest}")
+        format!(
+            "failed to initialize digest verifier for layer {}",
+            expected_digest
+        )
     })?;
 
     {
@@ -790,7 +801,7 @@ fn extract_layer(
 
     verifier
         .verify()
-        .with_context(|| format!("failed to verify layer digest {expected_digest}"))?;
+        .with_context(|| format!("failed to verify layer digest {}", expected_digest))?;
 
     Ok(())
 }
@@ -912,8 +923,9 @@ fn oci_whiteout_target_name(file_name: &OsStr) -> Option<&OsStr> {
 fn set_overlay_xattr(path: &Path, name: &str, value: &[u8]) -> anyhow::Result<()> {
     let path = CString::new(path.as_os_str().as_bytes()).with_context(|| {
         format!(
-            "failed to prepare path {} for overlay xattr {name}",
-            path.display()
+            "failed to prepare path {} for overlay xattr {}",
+            path.display(),
+            name
         )
     })?;
     let name = CString::new(name).context("failed to prepare overlay xattr name")?;
@@ -1133,7 +1145,10 @@ pub(crate) mod tests {
             if matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
                 return None;
             }
-            panic!("failed to get xattr {name} from {display_path}: {error}");
+            panic!(
+                "failed to get xattr {} from {}: {}",
+                name, display_path, error
+            );
         }
 
         value.truncate(result as usize);
@@ -1258,7 +1273,9 @@ pub(crate) mod tests {
         match storage_mutable.lock_layer_for_prune("sha256:layer") {
             LayerLockResult::Acquired(_lock) => {}
             LayerLockResult::Failed => panic!("failed to acquire an unlocked layer lock"),
-            LayerLockResult::Error(error) => panic!("unexpected error locking layer: {error:#}"),
+            LayerLockResult::Error(error) => {
+                panic!("unexpected error locking layer: {:#}", error)
+            }
         }
 
         assert_eq!(
@@ -1321,7 +1338,9 @@ pub(crate) mod tests {
         match storage_mutable.lock_layer_for_prune("sha256:layer") {
             LayerLockResult::Failed => {}
             LayerLockResult::Acquired(_) => panic!("prune unexpectedly acquired a locked layer"),
-            LayerLockResult::Error(error) => panic!("unexpected error locking layer: {error:#}"),
+            LayerLockResult::Error(error) => {
+                panic!("unexpected error locking layer: {:#}", error)
+            }
         }
     }
 

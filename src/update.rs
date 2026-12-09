@@ -21,14 +21,17 @@ pub fn update(storage: &StorageMutable, containers: Vec<String>) -> anyhow::Resu
         let fetched_manifest = client
             .fetch_image(storage, &reference, false)
             .with_context(|| {
-                format!("failed to update container `{container}` from {reference}")
+                format!(
+                    "failed to update container `{}` from {}",
+                    container, reference
+                )
             })?;
 
         let current_manifest = storage.read_container_manifest_digest(&container)?;
         if current_manifest == fetched_manifest.digest {
             eprintln!(
-                "{container} is already up to date at {}",
-                fetched_manifest.digest
+                "{} is already up to date at {}",
+                container, fetched_manifest.digest
             );
             continue;
         }
@@ -36,11 +39,14 @@ pub fn update(storage: &StorageMutable, containers: Vec<String>) -> anyhow::Resu
         storage
             .write_container_manifest_digest(&container, &fetched_manifest.digest)
             .with_context(|| {
-                format!("failed to publish updated manifest for container `{container}`")
+                format!(
+                    "failed to publish updated manifest for container `{}`",
+                    container
+                )
             })?;
         eprintln!(
-            "updated {container} from {current_manifest} to {}",
-            fetched_manifest.digest
+            "updated {} from {} to {}",
+            container, current_manifest, fetched_manifest.digest
         );
     }
 

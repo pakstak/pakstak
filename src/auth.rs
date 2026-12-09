@@ -16,10 +16,16 @@ struct TokenResponse {
 
 pub fn parse_bearer_challenge(header: &str) -> anyhow::Result<AuthChallenge> {
     let challenge = http_auth::parse_challenges(header)
-        .map_err(|error| anyhow!("failed to parse registry auth challenge `{header}`: {error:?}"))?
+        .map_err(|error| {
+            anyhow!(
+                "failed to parse registry auth challenge `{}`: {:?}",
+                header,
+                error
+            )
+        })?
         .into_iter()
         .find(|challenge| challenge.scheme.eq_ignore_ascii_case("Bearer"))
-        .ok_or_else(|| anyhow!("unsupported registry auth challenge `{header}`"))?;
+        .ok_or_else(|| anyhow!("unsupported registry auth challenge `{}`", header))?;
 
     let mut realm = None;
     let mut service = None;
