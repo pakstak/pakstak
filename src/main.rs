@@ -1,3 +1,7 @@
+use anyhow::Context as _;
+use clap::{Parser, Subcommand};
+use storage::{Storage, StorageMutable};
+
 mod auth;
 mod digest;
 mod fetch;
@@ -11,10 +15,6 @@ mod storage;
 mod switch;
 mod uninstall;
 mod update;
-
-use anyhow::Context as _;
-use clap::{Parser, Subcommand};
-use storage::{Storage, StorageMutable};
 
 #[derive(Debug, Parser)]
 #[command(version)]

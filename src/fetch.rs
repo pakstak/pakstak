@@ -324,11 +324,6 @@ fn registry_url(registry: &str, path: &str) -> String {
     format!("https://{}{}", registry, path)
 }
 
-#[cfg(test)]
-mod test_server;
-#[cfg(test)]
-mod tests;
-
 struct ManifestBytes {
     bytes: Vec<u8>,
     digest: String,
@@ -378,3 +373,8 @@ impl ManifestMediaType {
         Self::Unknown
     }
 }
+
+#[cfg(test)]
+mod test_server;
+#[cfg(test)]
+mod tests;

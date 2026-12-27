@@ -55,20 +55,10 @@ Pakstak uses OCI images but does not apply image configuration such as
 `ENTRYPOINT`, `CMD`, `ENV`, `WORKDIR`, or `USER`. Specify the command and any required
 environment or working-directory options explicitly.
 
-Provided by default:
-
-- a read-only root filesystem view based on the images
-- cleared environment variables
-- isolated namespaces (including the network)
-- fresh `/proc`, `/dev`, and `/tmp` mounts
-
-Host files and networking must be enabled explicitly with Bubblewrap options.
-
-Arguments after the first `--` are passed as-is to Bubblewrap, so you can define your own
-bindings and other sandbox parameters, for example:
+Stacking multiple containers:
 
 ```sh
-pakstak run my_alpine -- --share-net --bind "$HOME" /mnt -- /bin/sh
+pakstak run drivers_image my_alpine -- /bin/sh
 ```
 
 Update:
@@ -80,6 +70,36 @@ pakstak update
 Pakstak uses per-user storage. The `PAKSTAK_STORAGE_PATH` environment variable
 can override its location; otherwise it uses `$XDG_DATA_HOME/pakstak`, falling
 back to `$HOME/.local/share/pakstak` when `XDG_DATA_HOME` is unset or empty.
+
+### Permissions Customization
+
+Arguments after the first `--` are passed as-is to Bubblewrap, so you can define your own
+bindings and other sandbox parameters, for example:
+
+```sh
+pakstak run my_alpine -- --share-net --bind "$HOME" /mnt -- /bin/sh
+```
+
+Provided by default:
+
+- A read-only root filesystem view based on the images
+- Cleared environment variables
+- Isolated namespaces (including the network)
+- New `/proc`, `/dev`, and `/tmp` mounts
+
+Host files and networking must be enabled explicitly with Bubblewrap options.
+
+### Hardening
+
+Recommendations and optional ways to restrict the sandbox further:
+
+- Keep the kernel and Bubblewrap up to date.
+- Block nested user namespaces with `--unshare-user --disable-userns`
+  (both flags are needed together).
+  Breaks browser engines' internal sandboxes and other software that utilizes user namespaces.
+- Prevent terminal injection with the host sysctl `dev.tty.legacy_tiocsti=0`.
+  Alternatively, use `--new-session` or a seccomp filter on the `TIOCSTI` ioctl.
+- Filter some cap-less syscalls such as `io_uring_setup` with seccomp (`--seccomp FD`).
 
 ## Image Sources
 
