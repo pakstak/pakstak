@@ -1,3 +1,4 @@
+use crate::container::ContainerName;
 use crate::manifest::Descriptor;
 use crate::storage::Storage;
 use anyhow::{Context as _, bail};
@@ -6,7 +7,11 @@ use std::process::Command;
 
 const LAYER_LOCKS_DIR: &str = "/tmp/.layer_locks";
 
-pub fn run(storage: &Storage, containers: Vec<String>, command: Vec<String>) -> anyhow::Result<()> {
+pub fn run(
+    storage: &Storage,
+    containers: Vec<ContainerName>,
+    command: Vec<String>,
+) -> anyhow::Result<()> {
     let mut bwrap = build_bwrap_command(storage, containers, command)?;
 
     Err(bwrap.exec()).context("failed to replace process with bwrap")
@@ -14,7 +19,7 @@ pub fn run(storage: &Storage, containers: Vec<String>, command: Vec<String>) -> 
 
 fn build_bwrap_command(
     storage: &Storage,
-    containers: Vec<String>,
+    containers: Vec<ContainerName>,
     command: Vec<String>,
 ) -> anyhow::Result<Command> {
     if containers.is_empty() {
@@ -90,7 +95,7 @@ fn build_bwrap_command(
 
 fn read_stacked_layers(
     storage: &Storage,
-    containers: &[String],
+    containers: &[ContainerName],
 ) -> anyhow::Result<Vec<Descriptor>> {
     let mut layers = Vec::new();
 
@@ -117,6 +122,9 @@ fn read_stacked_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::ContainerName;
+    use crate::digest::Digest;
+    use crate::digest::tests::test_digest;
     use crate::storage::tests::storage_in;
     use std::ffi::OsString;
     use std::fs;
@@ -128,16 +136,19 @@ mod tests {
         let storage_path = temp_dir.path().join("storage");
         let storage = storage_in(&temp_dir).unwrap();
 
+        let manifest_digest = test_digest("manifest");
+        let layer_one = test_digest("one");
+        let layer_two = test_digest("two");
         write_container(
             &storage_path,
-            "test",
-            "sha256:manifest",
-            &["sha256:one", "sha256:two"],
+            &ContainerName::parse("test").unwrap(),
+            &manifest_digest,
+            &[layer_one.clone(), layer_two.clone()],
         );
 
         let bwrap = build_bwrap_command(
             &storage,
-            vec!["test".to_string()],
+            vec![ContainerName::parse("test").unwrap()],
             vec!["/bin/sh".to_string()],
         )
         .unwrap();
@@ -158,7 +169,7 @@ mod tests {
                 storage_path
                     .join("locks")
                     .join("layers")
-                    .join("sha256:one")
+                    .join(layer_one.to_string())
                     .into(),
                 OsString::from("/tmp/.layer_locks/0"),
                 OsString::from("--lock-file"),
@@ -167,7 +178,7 @@ mod tests {
                 storage_path
                     .join("locks")
                     .join("layers")
-                    .join("sha256:two")
+                    .join(layer_two.to_string())
                     .into(),
                 OsString::from("/tmp/.layer_locks/1"),
                 OsString::from("--lock-file"),
@@ -183,18 +194,40 @@ mod tests {
         let storage_path = temp_dir.path().join("storage");
         let storage = storage_in(&temp_dir).unwrap();
 
-        write_container(&storage_path, "base", "sha256:base", &["sha256:base-layer"]);
+        let base_manifest = test_digest("base");
+        let base_layer = test_digest("base-layer");
+        let runtime_manifest = test_digest("runtime");
+        let runtime_layer_one = test_digest("runtime-layer-one");
+        let runtime_layer_two = test_digest("runtime-layer-two");
+        let app_manifest = test_digest("app");
+        let app_layer = test_digest("app-layer");
+
         write_container(
             &storage_path,
-            "runtime",
-            "sha256:runtime",
-            &["sha256:runtime-layer-one", "sha256:runtime-layer-two"],
+            &ContainerName::parse("base").unwrap(),
+            &base_manifest,
+            &[base_layer.clone()],
         );
-        write_container(&storage_path, "app", "sha256:app", &["sha256:app-layer"]);
+        write_container(
+            &storage_path,
+            &ContainerName::parse("runtime").unwrap(),
+            &runtime_manifest,
+            &[runtime_layer_one.clone(), runtime_layer_two.clone()],
+        );
+        write_container(
+            &storage_path,
+            &ContainerName::parse("app").unwrap(),
+            &app_manifest,
+            &[app_layer.clone()],
+        );
 
         let bwrap = build_bwrap_command(
             &storage,
-            vec!["base".to_string(), "runtime".to_string(), "app".to_string()],
+            vec![
+                ContainerName::parse("base").unwrap(),
+                ContainerName::parse("runtime").unwrap(),
+                ContainerName::parse("app").unwrap(),
+            ],
             vec!["/bin/sh".to_string()],
         )
         .unwrap();
@@ -205,32 +238,28 @@ mod tests {
             .map(|window| window[1].clone())
             .collect();
 
-        let expected_overlay_sources: Vec<OsString> = [
-            "sha256:base-layer",
-            "sha256:runtime-layer-one",
-            "sha256:runtime-layer-two",
-            "sha256:app-layer",
-        ]
-        .into_iter()
-        .map(|digest| storage_path.join("layers").join(digest).into())
-        .collect();
+        let expected_overlay_sources: Vec<OsString> =
+            [base_layer, runtime_layer_one, runtime_layer_two, app_layer]
+                .into_iter()
+                .map(|digest| storage_path.join("layers").join(digest.to_string()).into())
+                .collect();
 
         assert_eq!(overlay_sources, expected_overlay_sources);
     }
 
     fn write_container(
         storage_path: &std::path::Path,
-        container: &str,
-        manifest_digest: &str,
-        layer_digests: &[&str],
+        container: &ContainerName,
+        manifest_digest: &Digest,
+        layer_digests: &[Digest],
     ) {
-        fs::create_dir_all(storage_path.join("containers").join(container)).unwrap();
+        fs::create_dir_all(storage_path.join("containers").join(container.as_str())).unwrap();
         fs::write(
             storage_path
                 .join("containers")
-                .join(container)
+                .join(container.as_str())
                 .join("manifest_digest"),
-            manifest_digest,
+            manifest_digest.to_string(),
         )
         .unwrap();
         fs::create_dir_all(storage_path.join("manifests")).unwrap();
@@ -254,7 +283,7 @@ mod tests {
         .unwrap();
 
         for layer_digest in layer_digests {
-            fs::create_dir_all(storage_path.join("layers").join(layer_digest)).unwrap();
+            fs::create_dir_all(storage_path.join("layers").join(layer_digest.to_string())).unwrap();
         }
     }
 }

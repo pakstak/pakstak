@@ -1,8 +1,10 @@
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
+use container::ContainerName;
 use storage::{Storage, StorageMutable};
 
 mod auth;
+mod container;
 mod digest;
 mod fetch;
 mod install;
@@ -30,24 +32,24 @@ enum Command {
         /// User-defined container name,
         /// must be unique, start with an ASCII letter or number, and only contain ASCII letters,
         /// numbers, dots, underscores, and dashes.
-        container: String,
+        container: ContainerName,
         /// Image reference to install, for example ghcr.io/org/container:tag.
         image: String,
     },
     /// Remove an installed container without deleting cached layers or manifests.
     Uninstall {
         /// Installed container name.
-        container: String,
+        container: ContainerName,
     },
     /// Update installed containers to their latest manifest and layers.
     Update {
         /// Optional installed containers to update. If omitted, all containers are updated.
-        containers: Vec<String>,
+        containers: Vec<ContainerName>,
     },
     /// Switch an installed container to a specific manifest digest.
     Switch {
         /// Installed container name.
-        container: String,
+        container: ContainerName,
         /// Manifest digest to switch to, for example sha256:...
         digest: String,
     },
@@ -69,7 +71,7 @@ enum Command {
                 https://www.kernel.org/doc/html/latest/filesystems/overlayfs.html",
             )
         )]
-        containers: Vec<String>,
+        containers: Vec<ContainerName>,
         /// Command and arguments that are passed to the Bubblewrap.
         #[arg(required = true, last = true)]
         command: Vec<String>,

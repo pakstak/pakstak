@@ -1,3 +1,4 @@
+use crate::digest::Digest;
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -5,15 +6,15 @@ use std::fmt;
 #[derive(PartialEq, Eq, Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Specifier {
-    Digest(String),
+    Digest(Digest),
     Tag(String),
 }
 
 impl Specifier {
-    pub fn as_typeless_str(&self) -> &str {
+    pub fn as_string(&self) -> String {
         match self {
-            Specifier::Digest(s) => s,
-            Specifier::Tag(s) => s,
+            Specifier::Digest(digest) => digest.to_string(),
+            Specifier::Tag(tag) => tag.clone(),
         }
     }
 }
@@ -50,12 +51,15 @@ impl Reference {
             bail!("image repository is missing");
         }
 
+        let specifier = match digest {
+            Some(digest) => Specifier::Digest(Digest::parse(digest)?),
+            None => Specifier::Tag(tag.unwrap_or("latest").to_owned()),
+        };
+
         Ok(Self {
             registry,
             repository,
-            specifier: digest
-                .map(|d| Specifier::Digest(d.to_owned()))
-                .unwrap_or_else(|| Specifier::Tag(tag.unwrap_or("latest").to_owned())),
+            specifier,
         })
     }
 }
@@ -78,6 +82,7 @@ impl fmt::Display for Reference {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::digest::tests::test_digest;
 
     #[test]
     fn rejects_reference_without_registry() {
@@ -109,18 +114,21 @@ mod tests {
 
     #[test]
     fn parses_digest_reference() {
-        let image = Reference::parse("example.com/org/container@sha256:abc").unwrap();
+        let digest = test_digest("image");
+        let image = Reference::parse(&format!("example.com/org/container@{}", digest)).unwrap();
         assert_eq!(image.registry, "example.com");
         assert_eq!(image.repository, "org/container");
-        assert_eq!(image.specifier, Specifier::Digest("sha256:abc".to_owned()));
+        assert_eq!(image.specifier, Specifier::Digest(digest));
     }
 
     #[test]
     fn parses_tagged_digest_reference() {
-        let image = Reference::parse("example.com/org/container:1.2.3@sha256:abc").unwrap();
+        let digest = test_digest("image");
+        let image =
+            Reference::parse(&format!("example.com/org/container:1.2.3@{}", digest)).unwrap();
         assert_eq!(image.registry, "example.com");
         assert_eq!(image.repository, "org/container");
-        assert_eq!(image.specifier, Specifier::Digest("sha256:abc".to_owned()));
+        assert_eq!(image.specifier, Specifier::Digest(digest));
     }
 
     #[test]
@@ -131,7 +139,12 @@ mod tests {
 
     #[test]
     fn formats_only_keeps_digest() {
-        let image = Reference::parse("example.com/org/container:1.2.3@sha256:abc").unwrap();
-        assert_eq!(image.to_string(), "example.com/org/container@sha256:abc");
+        let digest = test_digest("image");
+        let image =
+            Reference::parse(&format!("example.com/org/container:1.2.3@{}", digest)).unwrap();
+        assert_eq!(
+            image.to_string(),
+            format!("example.com/org/container@{}", digest)
+        );
     }
 }

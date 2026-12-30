@@ -1,9 +1,10 @@
+use crate::container::ContainerName;
 use crate::fetch::RegistryClient;
 use crate::storage::StorageMutable;
 use anyhow::Context as _;
 use std::collections::HashSet;
 
-pub fn update(storage: &StorageMutable, containers: Vec<String>) -> anyhow::Result<()> {
+pub fn update(storage: &StorageMutable, containers: Vec<ContainerName>) -> anyhow::Result<()> {
     let mut containers: HashSet<_> = containers.into_iter().collect();
 
     if containers.is_empty() {

@@ -1,5 +1,5 @@
-use crate::digest;
-use crate::digest::DigestVerifier;
+use crate::container::ContainerName;
+use crate::digest::{self, Digest, DigestVerifier};
 use crate::fetch::LayerFormat;
 use crate::manifest::ImageManifest;
 use crate::reference::Reference;
@@ -57,7 +57,10 @@ impl Storage {
         })
     }
 
-    pub fn read_container_manifest_digest(&self, container: &str) -> anyhow::Result<String> {
+    pub fn read_container_manifest_digest(
+        &self,
+        container: &ContainerName,
+    ) -> anyhow::Result<Digest> {
         let manifest_digest_path = self.container_path(container).join("manifest_digest");
         let manifest_digest = fs::read_to_string(&manifest_digest_path).with_context(|| {
             format!(
@@ -65,24 +68,29 @@ impl Storage {
                 manifest_digest_path.display()
             )
         })?;
-        let manifest_digest = manifest_digest.trim().to_string();
+        let manifest_digest = manifest_digest.trim();
         if manifest_digest.is_empty() {
             anyhow::bail!(
                 "container manifest digest {} is empty",
                 manifest_digest_path.display()
             );
         }
-        Ok(manifest_digest)
+        Digest::parse(manifest_digest).with_context(|| {
+            format!(
+                "invalid manifest digest in {}",
+                manifest_digest_path.display()
+            )
+        })
     }
 
-    pub fn read_manifest(&self, digest: &str) -> anyhow::Result<ImageManifest> {
+    pub fn read_manifest(&self, digest: &Digest) -> anyhow::Result<ImageManifest> {
         let manifest_path = self.manifest_path(digest);
         let manifest_bytes = self.read_manifest_bytes(digest)?;
         serde_json::from_slice(&manifest_bytes)
             .with_context(|| format!("failed to parse manifest {}", manifest_path.display()))
     }
 
-    pub fn read_manifest_bytes(&self, digest: &str) -> anyhow::Result<Vec<u8>> {
+    pub fn read_manifest_bytes(&self, digest: &Digest) -> anyhow::Result<Vec<u8>> {
         let manifest_path = self.manifest_path(digest);
         fs::read(&manifest_path)
             .with_context(|| format!("failed to read manifest {}", manifest_path.display()))
@@ -90,7 +98,7 @@ impl Storage {
 
     pub fn read_manifest_digests(
         &self,
-    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<String>> + '_> {
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Digest>> + '_> {
         let manifests_path = self.manifests_path();
         Ok(read_dir_entries(manifests_path, "manifests")?
             .filter_map(|entry| match entry {
@@ -107,13 +115,14 @@ impl Storage {
                 let digest = file_name.strip_suffix(".json").with_context(|| {
                     format!("manifest file {} does not end with .json", path.display())
                 })?;
-                Ok(digest.to_string())
+                Digest::parse(digest)
+                    .with_context(|| format!("invalid manifest file name {}", path.display()))
             }))
     }
 
     pub fn read_layer_digests(
         &self,
-    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<String>> + '_> {
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Digest>> + '_> {
         let layers_path = self.layers_path();
         Ok(read_dir_entries(layers_path, "layers")?
             .filter_map(|entry| match entry {
@@ -122,14 +131,17 @@ impl Storage {
                 Err(error) => Some(Err(error)),
             })
             .map(|entry| {
-                entry?
+                let entry = entry?;
+                let name = entry
                     .file_name()
                     .into_string()
-                    .map_err(|name| anyhow::anyhow!("layer name {:?} is not valid UTF-8", name))
+                    .map_err(|name| anyhow::anyhow!("layer name {:?} is not valid UTF-8", name))?;
+                Digest::parse(&name)
+                    .with_context(|| format!("invalid layer directory {}", entry.path().display()))
             }))
     }
 
-    pub fn read_container_reference(&self, container: &str) -> anyhow::Result<Reference> {
+    pub fn read_container_reference(&self, container: &ContainerName) -> anyhow::Result<Reference> {
         let reference_path = self.container_path(container).join("reference.json");
         let reference = fs::read(&reference_path)
             .with_context(|| format!("failed to read reference {}", reference_path.display()))?;
@@ -139,7 +151,7 @@ impl Storage {
 
     pub fn read_containers(
         &self,
-    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<String>> + '_> {
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<ContainerName>> + '_> {
         let containers_path = self.containers_path();
         Ok(read_dir_entries(containers_path, "containers")?
             .filter_map(|entry| match entry {
@@ -148,29 +160,32 @@ impl Storage {
                 Err(error) => Some(Err(error)),
             })
             .map(|entry| {
-                entry?
-                    .file_name()
-                    .into_string()
-                    .map_err(|name| anyhow::anyhow!("container name {:?} is not valid UTF-8", name))
+                let entry = entry?;
+                let name = entry.file_name().into_string().map_err(|name| {
+                    anyhow::anyhow!("container name {:?} is not valid UTF-8", name)
+                })?;
+                ContainerName::parse(&name).with_context(|| {
+                    format!("invalid container directory {}", entry.path().display())
+                })
             }))
     }
 
-    pub fn get_layer_path(&self, digest: &str) -> Option<PathBuf> {
+    pub fn get_layer_path(&self, digest: &Digest) -> Option<PathBuf> {
         let layer_path = self.layer_path(digest);
         layer_path.is_dir().then_some(layer_path)
     }
 
-    pub fn create_layer_lock_file(&self, digest: &str) -> anyhow::Result<PathBuf> {
+    pub fn create_layer_lock_file(&self, digest: &Digest) -> anyhow::Result<PathBuf> {
         let lock_path = self.layer_lock_path(digest);
         open_lock_file(&lock_path)?;
         Ok(lock_path)
     }
 
-    pub fn is_container_taken(&self, container: &str) -> bool {
+    pub fn is_container_taken(&self, container: &ContainerName) -> bool {
         self.container_path(container).is_dir()
     }
 
-    pub fn ensure_container_installed(&self, container: &str) -> anyhow::Result<()> {
+    pub fn ensure_container_installed(&self, container: &ContainerName) -> anyhow::Result<()> {
         if !self.container_path(container).is_dir() {
             anyhow::bail!("container {} not installed", container);
         }
@@ -178,7 +193,7 @@ impl Storage {
         Ok(())
     }
 
-    pub fn is_manifest_saved(&self, digest: &str, verify: bool) -> anyhow::Result<bool> {
+    pub fn is_manifest_saved(&self, digest: &Digest, verify: bool) -> anyhow::Result<bool> {
         let manifest_path = self.manifest_path(digest);
 
         if !manifest_path.is_file() {
@@ -203,15 +218,15 @@ impl Storage {
         self.storage_path.join("containers")
     }
 
-    fn container_path(&self, container: &str) -> PathBuf {
-        self.containers_path().join(container)
+    fn container_path(&self, container: &ContainerName) -> PathBuf {
+        self.containers_path().join(container.as_str())
     }
 
     fn manifests_path(&self) -> PathBuf {
         self.storage_path.join("manifests")
     }
 
-    fn manifest_path(&self, digest: &str) -> PathBuf {
+    fn manifest_path(&self, digest: &Digest) -> PathBuf {
         self.manifests_path().join(format!("{}.json", digest))
     }
 
@@ -219,8 +234,8 @@ impl Storage {
         self.storage_path.join("layers")
     }
 
-    fn layer_path(&self, digest: &str) -> PathBuf {
-        self.layers_path().join(digest)
+    fn layer_path(&self, digest: &Digest) -> PathBuf {
+        self.layers_path().join(digest.to_string())
     }
 
     fn locks_path(&self) -> PathBuf {
@@ -231,8 +246,8 @@ impl Storage {
         self.locks_path().join("layers")
     }
 
-    fn layer_lock_path(&self, digest: &str) -> PathBuf {
-        self.layer_locks_path().join(digest)
+    fn layer_lock_path(&self, digest: &Digest) -> PathBuf {
+        self.layer_locks_path().join(digest.to_string())
     }
 
     fn temporary_path_for(&self, output_path: &Path) -> anyhow::Result<PathBuf> {
@@ -275,45 +290,48 @@ impl StorageMutable {
         Ok(Self { storage })
     }
 
-    pub fn read_container_manifest_digest(&self, container: &str) -> anyhow::Result<String> {
+    pub fn read_container_manifest_digest(
+        &self,
+        container: &ContainerName,
+    ) -> anyhow::Result<Digest> {
         self.storage.read_container_manifest_digest(container)
     }
 
-    pub fn read_container_reference(&self, container: &str) -> anyhow::Result<Reference> {
+    pub fn read_container_reference(&self, container: &ContainerName) -> anyhow::Result<Reference> {
         self.storage.read_container_reference(container)
     }
 
     pub fn read_containers(
         &self,
-    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<String>> + '_> {
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<ContainerName>> + '_> {
         self.storage.read_containers()
     }
 
-    pub fn read_manifest(&self, digest: &str) -> anyhow::Result<ImageManifest> {
+    pub fn read_manifest(&self, digest: &Digest) -> anyhow::Result<ImageManifest> {
         self.storage.read_manifest(digest)
     }
 
-    pub fn read_manifest_bytes(&self, digest: &str) -> anyhow::Result<Vec<u8>> {
+    pub fn read_manifest_bytes(&self, digest: &Digest) -> anyhow::Result<Vec<u8>> {
         self.storage.read_manifest_bytes(digest)
     }
 
     pub fn read_manifest_digests(
         &self,
-    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<String>> + '_> {
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Digest>> + '_> {
         self.storage.read_manifest_digests()
     }
 
     pub fn read_layer_digests(
         &self,
-    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<String>> + '_> {
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Digest>> + '_> {
         self.storage.read_layer_digests()
     }
 
-    pub fn get_layer_path(&self, digest: &str) -> Option<PathBuf> {
+    pub fn get_layer_path(&self, digest: &Digest) -> Option<PathBuf> {
         self.storage.get_layer_path(digest)
     }
 
-    pub fn lock_layer_for_prune(&self, digest: &str) -> LayerLockResult {
+    pub fn lock_layer_for_prune(&self, digest: &Digest) -> LayerLockResult {
         let lock_path = self.storage.layer_lock_path(digest);
         let file = match open_lock_file(&lock_path) {
             Ok(file) => file,
@@ -338,7 +356,7 @@ impl StorageMutable {
 
     pub fn read_layer_lock_digests(
         &self,
-    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<String>> + '_> {
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Digest>> + '_> {
         let layer_locks_path = self.storage.layer_locks_path();
         Ok(read_dir_entries(layer_locks_path, "layer locks")?
             .filter_map(|entry| match entry {
@@ -347,25 +365,28 @@ impl StorageMutable {
                 Err(error) => Some(Err(error)),
             })
             .map(|entry| {
-                entry?.file_name().into_string().map_err(|name| {
+                let entry = entry?;
+                let name = entry.file_name().into_string().map_err(|name| {
                     anyhow::anyhow!("layer lock name {:?} is not valid UTF-8", name)
-                })
+                })?;
+                Digest::parse(&name)
+                    .with_context(|| format!("invalid layer lock file {}", entry.path().display()))
             }))
     }
 
-    pub fn is_container_taken(&self, container: &str) -> bool {
+    pub fn is_container_taken(&self, container: &ContainerName) -> bool {
         self.storage.is_container_taken(container)
     }
 
-    pub fn ensure_container_installed(&self, container: &str) -> anyhow::Result<()> {
+    pub fn ensure_container_installed(&self, container: &ContainerName) -> anyhow::Result<()> {
         self.storage.ensure_container_installed(container)
     }
 
-    pub fn is_manifest_saved(&self, digest: &str, verify: bool) -> anyhow::Result<bool> {
+    pub fn is_manifest_saved(&self, digest: &Digest, verify: bool) -> anyhow::Result<bool> {
         self.storage.is_manifest_saved(digest, verify)
     }
 
-    pub fn write_manifest(&self, digest: &str, contents: &[u8]) -> anyhow::Result<()> {
+    pub fn write_manifest(&self, digest: &Digest, contents: &[u8]) -> anyhow::Result<()> {
         let path = self.storage.manifest_path(digest);
         self.atomic_write(&path, contents)
             .with_context(|| format!("failed to write manifest to {}", path.display()))
@@ -373,21 +394,22 @@ impl StorageMutable {
 
     pub fn write_container_manifest_digest(
         &self,
-        container: &str,
-        digest: &str,
+        container: &ContainerName,
+        digest: &Digest,
     ) -> anyhow::Result<()> {
         let path = self
             .storage
             .container_path(container)
             .join("manifest_digest");
-        self.atomic_write(&path, digest.as_bytes())
+        let contents = digest.to_string();
+        self.atomic_write(&path, contents.as_bytes())
             .with_context(|| format!("failed to write manifest digest to {}", path.display()))
     }
 
     pub fn write_container(
         &self,
-        container: &str,
-        manifest_digest: &str,
+        container: &ContainerName,
+        manifest_digest: &Digest,
         reference: &Reference,
     ) -> anyhow::Result<()> {
         let container_path = self.storage.container_path(container);
@@ -401,7 +423,7 @@ impl StorageMutable {
 
         fs::write(
             temporary_container_path.join("manifest_digest"),
-            manifest_digest,
+            manifest_digest.to_string(),
         )
         .with_context(|| {
             format!(
@@ -424,20 +446,20 @@ impl StorageMutable {
         self.publish_directory(&temporary_container_path, &container_path)
     }
 
-    pub fn remove_container(&self, container: &str) -> anyhow::Result<()> {
+    pub fn remove_container(&self, container: &ContainerName) -> anyhow::Result<()> {
         self.ensure_container_installed(container)?;
         let container_path = self.storage.container_path(container);
 
         self.remove_directory(&container_path, "container")
     }
 
-    pub fn remove_manifest(&self, digest: &str) -> anyhow::Result<()> {
+    pub fn remove_manifest(&self, digest: &Digest) -> anyhow::Result<()> {
         let manifest_path = self.storage.manifest_path(digest);
         self.remove_file(&manifest_path, "manifest")
             .with_context(|| format!("failed to remove manifest {}", digest))
     }
 
-    pub fn remove_layer(&self, digest: &str) -> anyhow::Result<()> {
+    pub fn remove_layer(&self, digest: &Digest) -> anyhow::Result<()> {
         let layer_path = self.storage.layer_path(digest);
         self.remove_directory(&layer_path, "layer")
             .with_context(|| format!("failed to remove layer {}", digest))
@@ -445,7 +467,7 @@ impl StorageMutable {
 
     pub fn write_layer(
         &self,
-        digest: &str,
+        digest: &Digest,
         format: LayerFormat,
         reader: impl Read,
     ) -> anyhow::Result<()> {
@@ -751,16 +773,11 @@ fn acquire_lock(storage_path: &Path, mode: LockMode) -> anyhow::Result<StorageLo
 
 fn extract_layer(
     reader: impl Read,
-    expected_digest: &str,
+    expected_digest: &Digest,
     format: LayerFormat,
     output_dir: &Path,
 ) -> anyhow::Result<()> {
-    let mut verifier = DigestVerifier::new(reader, expected_digest).with_context(|| {
-        format!(
-            "failed to initialize digest verifier for layer {}",
-            expected_digest
-        )
-    })?;
+    let mut verifier = DigestVerifier::new(reader, expected_digest);
 
     {
         let mut peekable = BufReader::new(&mut verifier);
@@ -951,6 +968,7 @@ fn set_overlay_xattr(path: &Path, name: &str, value: &[u8]) -> anyhow::Result<()
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::digest::tests::test_digest;
     use std::sync::Mutex;
     use std::{fs::Permissions, os::unix::fs::symlink};
     use temp_dir::TempDir;
@@ -1245,11 +1263,13 @@ pub(crate) mod tests {
             .join("storage")
             .join("locks")
             .join("layers")
-            .join("sha256:layer");
+            .join(test_digest("layer").to_string());
         ensure_parent_dir(&lock_path).unwrap();
         fs::write(&lock_path, b"existing layer lock contents").unwrap();
 
-        storage.create_layer_lock_file("sha256:layer").unwrap();
+        storage
+            .create_layer_lock_file(&test_digest("layer"))
+            .unwrap();
 
         assert_eq!(
             fs::read(&lock_path).unwrap(),
@@ -1266,11 +1286,11 @@ pub(crate) mod tests {
             .join("storage")
             .join("locks")
             .join("layers")
-            .join("sha256:layer");
+            .join(test_digest("layer").to_string());
         ensure_parent_dir(&lock_path).unwrap();
         fs::write(&lock_path, b"existing layer lock contents").unwrap();
 
-        match storage_mutable.lock_layer_for_prune("sha256:layer") {
+        match storage_mutable.lock_layer_for_prune(&test_digest("layer")) {
             LayerLockResult::Acquired(_lock) => {}
             LayerLockResult::Failed => panic!("failed to acquire an unlocked layer lock"),
             LayerLockResult::Error(error) => {
@@ -1291,7 +1311,7 @@ pub(crate) mod tests {
         let lock_path = storage_path
             .join("locks")
             .join("layers")
-            .join("sha256:layer");
+            .join(test_digest("layer").to_string());
         ensure_parent_dir(&lock_path).unwrap();
         let lock_file = fs::OpenOptions::new()
             .read(true)
@@ -1335,7 +1355,7 @@ pub(crate) mod tests {
         };
         let storage_mutable = storage_mutable_in(PathBuf::from(storage_parent)).unwrap();
 
-        match storage_mutable.lock_layer_for_prune("sha256:layer") {
+        match storage_mutable.lock_layer_for_prune(&test_digest("layer")) {
             LayerLockResult::Failed => {}
             LayerLockResult::Acquired(_) => panic!("prune unexpectedly acquired a locked layer"),
             LayerLockResult::Error(error) => {
@@ -1349,7 +1369,9 @@ pub(crate) mod tests {
         let temp_dir = TempDir::new().unwrap();
         let storage = storage_in(&temp_dir).unwrap();
 
-        let error = storage.read_manifest_bytes("sha256:missing").unwrap_err();
+        let error = storage
+            .read_manifest_bytes(&test_digest("missing"))
+            .unwrap_err();
         let io_error = error
             .chain()
             .find_map(|error| error.downcast_ref::<io::Error>())

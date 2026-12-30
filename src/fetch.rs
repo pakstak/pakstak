@@ -1,5 +1,5 @@
 use crate::auth;
-use crate::digest;
+use crate::digest::{self, Digest};
 use crate::manifest::{FetchedManifest, ImageIndex, ImageManifest};
 use crate::reference::{Reference, Specifier};
 use crate::storage::StorageMutable;
@@ -172,7 +172,7 @@ impl RegistryClient {
         let path = format!(
             "/v2/{}/manifests/{}",
             reference.repository,
-            specifier.as_typeless_str(),
+            specifier.as_string(),
         );
         eprintln!("requesting manifest {}", reference);
         let response = self
@@ -186,8 +186,9 @@ impl RegistryClient {
             .get("Docker-Content-Digest")
             .context("registry response did not include Docker-Content-Digest header")?
             .to_str()
-            .context("registry returned an invalid Docker-Content-Digest header")?
-            .to_string();
+            .context("registry returned an invalid Docker-Content-Digest header")?;
+        let header_digest = Digest::parse(header_digest)
+            .context("registry returned an invalid Docker-Content-Digest header")?;
 
         let mut bytes = Vec::new();
         let (_, body) = response.into_parts();
@@ -214,7 +215,7 @@ impl RegistryClient {
         accept: &str,
         expected_size: u64,
     ) -> anyhow::Result<impl Read> {
-        let digest = reference.specifier.as_typeless_str();
+        let digest = reference.specifier.as_string();
         let path = format!("/v2/{}/blobs/{}", reference.repository, digest);
         eprintln!(
             "requesting layer {} ({} bytes) from {}",
@@ -326,7 +327,7 @@ fn registry_url(registry: &str, path: &str) -> String {
 
 struct ManifestBytes {
     bytes: Vec<u8>,
-    digest: String,
+    digest: Digest,
     media_type: ManifestMediaType,
 }
 

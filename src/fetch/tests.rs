@@ -1,6 +1,6 @@
 use super::RegistryClient;
 use super::test_server::{MockResponse, MockServer};
-use crate::digest::{DigestError, VerificationFailed};
+use crate::digest::{Digest, DigestError, VerificationFailed};
 use crate::manifest::FetchedManifest;
 use crate::reference::{Reference, Specifier};
 use crate::storage::StorageMutable;
@@ -70,7 +70,7 @@ fn pinned_manifest_digest_mismatch() {
 }
 
 // Checks manifest rejection; arguments select a mismatched response header or requested digest.
-fn manifest_digest_mismatch(header_digest: Option<String>, requested_digest: Option<String>) {
+fn manifest_digest_mismatch(header_digest: Option<Digest>, requested_digest: Option<Digest>) {
     assert!(header_digest.is_some() ^ requested_digest.is_some());
     let manifest = image_manifest(&[]);
     let actual_digest = sha256_digest(&manifest);
@@ -79,7 +79,7 @@ fn manifest_digest_mismatch(header_digest: Option<String>, requested_digest: Opt
         || Specifier::Tag("latest".to_owned()),
         |digest| Specifier::Digest(digest.clone()),
     );
-    let requested_specifier = specifier.as_typeless_str().to_owned();
+    let requested_specifier = specifier.as_string();
     let mismatched_digest = header_digest
         .as_ref()
         .or(requested_digest.as_ref())
@@ -125,7 +125,11 @@ fn layer_digest_mismatch() {
     });
 }
 
-fn failed_layer(layer: Vec<u8>, expected_digest: &str, check_error: impl FnOnce(&anyhow::Error)) {
+fn failed_layer(
+    layer: Vec<u8>,
+    expected_digest: &Digest,
+    check_error: impl FnOnce(&anyhow::Error),
+) {
     let manifest = image_manifest(&[(expected_digest, TAR_LAYER_MEDIA_TYPE, layer.len() as u64)]);
     let manifest_digest = sha256_digest(&manifest);
     let server = MockServer::new();
@@ -183,10 +187,47 @@ fn later_layer_failure() {
     assert!(!storage.is_manifest_saved(&manifest_digest, false).unwrap());
 }
 
-fn manifest_response(manifest: Vec<u8>, digest: &str) -> MockResponse {
+#[test]
+fn manifest_with_traversal_layer_digest_is_rejected() {
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "layers": [{
+            "digest": "../../../etc",
+            "mediaType": TAR_LAYER_MEDIA_TYPE,
+            "size": 0,
+        }],
+    }))
+    .unwrap();
+    let manifest_digest = sha256_digest(&manifest);
+
+    let mut server = MockServer::new();
+    server.respond(manifest_response(manifest, &manifest_digest));
+
+    let temp_dir = TempDir::new().unwrap();
+    let storage = storage_mutable_in(temp_dir.path()).unwrap();
+    let error = fetch(&server, &storage, Specifier::Tag("latest".to_owned()))
+        .err()
+        .expect("fetch unexpectedly succeeded");
+
+    let message = format!("{:#}", error);
+    assert!(
+        message.contains("../../../etc"),
+        "unexpected error: {}",
+        message
+    );
+    assert!(!storage.is_manifest_saved(&manifest_digest, false).unwrap());
+    let manifest_request = server.read_request().unwrap();
+    assert_eq!(
+        manifest_request.path,
+        format!("/v2/{}/manifests/latest", REPOSITORY)
+    );
+    assert!(server.read_request().is_none());
+}
+
+fn manifest_response(manifest: Vec<u8>, digest: &Digest) -> MockResponse {
     MockResponse::ok(manifest)
         .header("Content-Type", MANIFEST_MEDIA_TYPE)
-        .header("Docker-Content-Digest", digest)
+        .header("Docker-Content-Digest", digest.to_string())
 }
 
 fn fetch(
@@ -203,11 +244,12 @@ fn fetch(
     client.fetch_image(storage, &reference, false)
 }
 
-fn sha256_digest(bytes: &[u8]) -> String {
-    format!(
+fn sha256_digest(bytes: &[u8]) -> Digest {
+    Digest::parse(&format!(
         "sha256:{}",
         hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes).as_ref())
-    )
+    ))
+    .unwrap()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -230,7 +272,7 @@ fn tar_layer(files: &[(&str, &[u8])]) -> Vec<u8> {
     bytes
 }
 
-fn image_manifest(layers: &[(&str, &str, u64)]) -> Vec<u8> {
+fn image_manifest(layers: &[(&Digest, &str, u64)]) -> Vec<u8> {
     let layers = layers
         .iter()
         .map(|(digest, media_type, size)| {
