@@ -1,6 +1,8 @@
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use container::ContainerName;
+use digest::Digest;
+use reference::Reference;
 use storage::{Storage, StorageMutable};
 
 mod auth;
@@ -34,7 +36,7 @@ enum Command {
         /// numbers, dots, underscores, and dashes.
         container: ContainerName,
         /// Image reference to install, for example ghcr.io/org/container:tag.
-        image: String,
+        image: Reference,
     },
     /// Remove an installed container without deleting cached layers or manifests.
     Uninstall {
@@ -51,7 +53,7 @@ enum Command {
         /// Installed container name.
         container: ContainerName,
         /// Manifest digest to switch to, for example sha256:...
-        digest: String,
+        digest: Digest,
     },
     /// Remove cached manifests and layers that are not used by installed containers.
     Prune,

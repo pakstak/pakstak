@@ -66,6 +66,8 @@ fn arch_matches(host_arch: &str, entry_arch: &str) -> bool {
         "loongarch64" => &["loongarch64", "loong64"],
         "powerpc64" if cfg!(target_endian = "little") => &["powerpc64", "ppc64le"],
         "powerpc64" => &["powerpc64", "ppc64"],
+        "mips" if cfg!(target_endian = "little") => &["mips", "mipsle"],
+        "mips64" if cfg!(target_endian = "little") => &["mips64", "mips64le"],
         _ => &[host_arch],
     };
     options.contains(&entry_arch)

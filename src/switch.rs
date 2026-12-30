@@ -8,16 +8,14 @@ use anyhow::Context as _;
 pub fn switch(
     storage: &StorageMutable,
     container: &ContainerName,
-    digest: &str,
+    digest: &Digest,
 ) -> anyhow::Result<()> {
-    let digest = Digest::parse(digest)?;
-
     storage.ensure_container_installed(container)?;
 
     let mut reference = storage
         .read_container_reference(container)
         .with_context(|| format!("failed to read reference for container `{}`", container))?;
-    reference.specifier = Specifier::Digest(digest);
+    reference.specifier = Specifier::Digest(digest.clone());
 
     let fetched_manifest = RegistryClient::new()
         .fetch_image(storage, &reference, false)

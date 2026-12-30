@@ -2,6 +2,7 @@ use crate::digest::Digest;
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::str::FromStr;
 
 #[derive(PartialEq, Eq, Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +62,14 @@ impl Reference {
             repository,
             specifier,
         })
+    }
+}
+
+impl FromStr for Reference {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
     }
 }
 
