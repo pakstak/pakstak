@@ -289,3 +289,26 @@ fn image_manifest(layers: &[(&Digest, &str, u64)]) -> Vec<u8> {
     }))
     .unwrap()
 }
+
+#[test]
+fn manifest_exceeding_size_limit_is_rejected() {
+    let body = vec![b' '; super::MAX_MANIFEST_SIZE + 1];
+    let manifest_digest = sha256_digest(&body);
+
+    let server = MockServer::new();
+    server.respond(manifest_response(body, &manifest_digest));
+
+    let temp_dir = TempDir::new().unwrap();
+    let storage = storage_mutable_in(temp_dir.path()).unwrap();
+    let error = fetch(&server, &storage, Specifier::Tag("latest".to_owned()))
+        .err()
+        .expect("fetch unexpectedly succeeded");
+
+    let message = format!("{:#}", error);
+    assert!(
+        message.contains("size limit"),
+        "unexpected error: {}",
+        message
+    );
+    assert!(!storage.is_manifest_saved(&manifest_digest, false).unwrap());
+}

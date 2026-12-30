@@ -5,6 +5,7 @@ use crate::reference::{Reference, Specifier};
 use crate::storage::StorageMutable;
 use anyhow::{Context as _, bail};
 use std::collections::HashMap;
+use std::env;
 use std::io::{BufReader, Read};
 use std::sync::Arc;
 use ureq::tls::{RootCerts, TlsConfig};
@@ -17,6 +18,8 @@ const INDEX_MEDIA_TYPES: &[&str] = &[
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
 ];
+
+const MAX_MANIFEST_SIZE: usize = 10 * 1024 * 1024;
 
 fn rustls_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
@@ -145,13 +148,32 @@ impl RegistryClient {
     ) -> anyhow::Result<FetchedManifest> {
         let index: ImageIndex =
             serde_json::from_slice(&fetched.bytes).context("failed to parse manifest index")?;
-        let descriptor_digest = &index
+        let descriptor = match index
             .manifests
             .iter()
             .find(|manifest| manifest.matches_current_platform())
-            .or_else(|| index.manifests.first())
-            .context("manifest index does not contain any manifests")?
-            .digest;
+        {
+            Some(descriptor) => descriptor,
+            None => {
+                let first = index
+                    .manifests
+                    .first()
+                    .context("manifest index does not contain any manifests")?;
+                let platform = first.platform.as_ref().map_or_else(
+                    || "unknown".to_string(),
+                    |p| format!("{}/{}", p.os, p.architecture),
+                );
+                eprintln!(
+                    "warning: no manifest matched host platform {}/{}; using first entry {} (platform {})",
+                    env::consts::OS,
+                    env::consts::ARCH,
+                    first.digest,
+                    platform
+                );
+                first
+            }
+        };
+        let descriptor_digest = &descriptor.digest;
 
         let mut manifest_reference = reference.clone();
         manifest_reference.specifier = Specifier::Digest(descriptor_digest.to_owned());
@@ -193,8 +215,16 @@ impl RegistryClient {
         let mut bytes = Vec::new();
         let (_, body) = response.into_parts();
         body.into_reader()
+            .take(MAX_MANIFEST_SIZE as u64 + 1)
             .read_to_end(&mut bytes)
             .with_context(|| format!("failed to read manifest response body from {}", path))?;
+        if bytes.len() > MAX_MANIFEST_SIZE {
+            bail!(
+                "manifest response from {} exceeds the {} byte size limit",
+                path,
+                MAX_MANIFEST_SIZE
+            );
+        }
         digest::verify_bytes(&bytes, &header_digest)
             .with_context(|| format!("failed to verify manifest digest {}", header_digest))?;
         if let Specifier::Digest(requested_digest) = specifier {

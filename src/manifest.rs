@@ -40,19 +40,35 @@ impl Descriptor {
     pub fn matches_current_platform(&self) -> bool {
         match &self.platform {
             Some(platform) => {
-                platform.os == env::consts::OS && platform.architecture == normalized_arch()
+                os_matches(env::consts::OS, &platform.os)
+                    && arch_matches(env::consts::ARCH, &platform.architecture)
             }
             None => false,
         }
     }
 }
 
-fn normalized_arch() -> &'static str {
-    match env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        arch => arch,
-    }
+// Entry names accepted per host platform: OCI image-spec defers platform names to
+// Go's GOOS/GOARCH lists (image-spec/config.md); host names are Rust's env::consts::OS/ARCH.
+fn os_matches(host_os: &str, entry_os: &str) -> bool {
+    let options: &[&str] = match host_os {
+        "macos" => &["macos", "darwin"],
+        _ => &[host_os],
+    };
+    options.contains(&entry_os)
+}
+
+fn arch_matches(host_arch: &str, entry_arch: &str) -> bool {
+    let options: &[&str] = match host_arch {
+        "x86_64" => &["x86_64", "amd64", "x86-64"],
+        "x86" => &["x86", "386", "i386", "i686"],
+        "aarch64" => &["aarch64", "arm64"],
+        "loongarch64" => &["loongarch64", "loong64"],
+        "powerpc64" if cfg!(target_endian = "little") => &["powerpc64", "ppc64le"],
+        "powerpc64" => &["powerpc64", "ppc64"],
+        _ => &[host_arch],
+    };
+    options.contains(&entry_arch)
 }
 
 #[cfg(test)]

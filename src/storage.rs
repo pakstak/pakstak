@@ -12,7 +12,7 @@ use std::io::{self, BufReader, Read};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tar::Archive;
 
 fn storage_path_from_env() -> anyhow::Result<PathBuf> {
@@ -933,8 +933,12 @@ fn oci_whiteout_target_name(file_name: &OsStr) -> Option<&OsStr> {
     let bytes = file_name.as_bytes();
     bytes
         .strip_prefix(b".wh.")
-        .filter(|target| !target.is_empty())
         .map(OsStr::from_bytes)
+        // "." and ".." would escape the directory via Path::join.
+        .filter(|target| {
+            let mut components = Path::new(*target).components();
+            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+        })
 }
 
 fn set_overlay_xattr(path: &Path, name: &str, value: &[u8]) -> anyhow::Result<()> {
@@ -1378,5 +1382,17 @@ pub(crate) mod tests {
             .expect("error chain should include the underlying io::Error");
 
         assert_eq!(io_error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn oci_whiteout_target_name_rejects_dot_components() {
+        assert_eq!(
+            oci_whiteout_target_name(OsStr::new(".wh.file")),
+            Some(OsStr::new("file"))
+        );
+        assert_eq!(oci_whiteout_target_name(OsStr::new(".wh.")), None);
+        assert_eq!(oci_whiteout_target_name(OsStr::new(".wh..")), None);
+        assert_eq!(oci_whiteout_target_name(OsStr::new(".wh...")), None);
+        assert_eq!(oci_whiteout_target_name(OsStr::new(".wh.a/b")), None);
     }
 }

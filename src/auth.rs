@@ -1,6 +1,8 @@
 use anyhow::{Context as _, anyhow, bail};
 use serde::Deserialize;
 
+const MAX_TOKEN_RESPONSE_SIZE: u64 = 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthChallenge {
     pub realm: String,
@@ -69,6 +71,8 @@ pub fn fetch_bearer_token(
     })?;
     let body = response
         .body_mut()
+        .with_config()
+        .limit(MAX_TOKEN_RESPONSE_SIZE)
         .read_to_vec()
         .context("failed to read registry auth token response")?;
     let token: TokenResponse =
