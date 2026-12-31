@@ -69,12 +69,6 @@ impl Storage {
             )
         })?;
         let manifest_digest = manifest_digest.trim();
-        if manifest_digest.is_empty() {
-            anyhow::bail!(
-                "container manifest digest {} is empty",
-                manifest_digest_path.display()
-            );
-        }
         Digest::parse(manifest_digest).with_context(|| {
             format!(
                 "invalid manifest digest in {}",

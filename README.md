@@ -45,6 +45,11 @@ Install an image:
 pakstak install my_alpine registry-1.docker.io/library/alpine:latest
 ```
 
+Image references must use the full form `registry/repository:tag` or
+`registry/repository@digest`: the registry host (optionally with a port), the
+repository path within the registry, and an explicit tag or digest are all
+required.
+
 Run a command from an installed container:
 
 ```sh

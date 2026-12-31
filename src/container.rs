@@ -7,12 +7,6 @@ pub struct ContainerName(String);
 
 impl ContainerName {
     pub fn parse(s: &str) -> Result<Self, ContainerNameError> {
-        if s.is_empty() {
-            return Err(ContainerNameError::Empty);
-        }
-        if s == "." || s == ".." {
-            return Err(ContainerNameError::Reserved(s.to_string()));
-        }
         if !s
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -51,10 +45,6 @@ impl fmt::Display for ContainerName {
 
 #[derive(Debug, Error)]
 pub enum ContainerNameError {
-    #[error("container name cannot be empty")]
-    Empty,
-    #[error("container name `{0}` is not allowed")]
-    Reserved(String),
     #[error(
         "container name `{0}` contains invalid characters; use only ASCII letters, numbers, dots, underscores, and dashes"
     )]

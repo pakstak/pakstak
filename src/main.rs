@@ -35,7 +35,11 @@ enum Command {
         /// must be unique, start with an ASCII letter or number, and only contain ASCII letters,
         /// numbers, dots, underscores, and dashes.
         container: ContainerName,
-        /// Image reference to install, for example ghcr.io/org/container:tag.
+        /// Image reference to install, with an explicit tag or digest,
+        /// such as example.com/org/container:tag.
+        ///
+        /// The full form is registry/repository:tag or registry/repository@digest;
+        /// the registry, repository, and tag or digest are all required.
         image: Reference,
     },
     /// Remove an installed container without deleting cached layers or manifests.
