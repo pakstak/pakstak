@@ -8,7 +8,7 @@ Bubblewrap is used to stack layers/images and provide an isolated environment fo
 
 ## Goals
 
-- Work on any Linux distribution that has non-setuid Bubblewrap
+- Work on any Linux distribution
 - Reasonable and customizable isolation
 - Require no special privileges (be rootless)
 - Well-supported backing format (OCI images)
@@ -29,7 +29,7 @@ This is experimental software. Expect breaking changes.
 
 If compiled statically:
 
-- Non-setuid version of Bubblewrap
+- Bubblewrap >= 0.13.1
 - CA certificates
 
 If the build is not static, additionally:
@@ -105,6 +105,8 @@ Recommendations and optional ways to restrict the sandbox further:
 - Prevent terminal injection with the host sysctl `dev.tty.legacy_tiocsti=0`.
   Alternatively, use `--new-session` or a seccomp filter on the `TIOCSTI` ioctl.
 - Filter some cap-less syscalls such as `io_uring_setup` with seccomp (`--seccomp FD`).
+- Avoid `--as-pid-1` in custom arguments: it leaks the layer-lock file
+  descriptors into the payload instead of properly managing them.
 
 ## Image Sources
 

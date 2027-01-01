@@ -54,11 +54,14 @@ fn prune_manifests(
     storage: &StorageRemove,
     used_manifests: &HashSet<Digest>,
 ) -> anyhow::Result<usize> {
-    storage
+    let manifest_digests = storage
         .read_manifest_digests()?
+        .map(|digest| digest.context("failed to read cached manifest digest"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    manifest_digests
+        .into_iter()
         .try_fold(0, |removed, manifest_digest| {
-            let manifest_digest =
-                manifest_digest.context("failed to read cached manifest digest")?;
             if used_manifests.contains(&manifest_digest) {
                 return Ok(removed);
             }
@@ -71,10 +74,14 @@ fn prune_manifests(
 }
 
 fn prune_layers(storage: &StorageRemove, used_layers: &HashSet<Digest>) -> anyhow::Result<usize> {
-    storage
+    let layer_digests = storage
         .read_layer_digests()?
+        .map(|digest| digest.context("failed to read cached layer digest"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    layer_digests
+        .into_iter()
         .try_fold(0, |removed, layer_digest| {
-            let layer_digest = layer_digest.context("failed to read cached layer digest")?;
             if used_layers.contains(&layer_digest) {
                 return Ok(removed);
             }
@@ -104,8 +111,12 @@ fn prune_layers(storage: &StorageRemove, used_layers: &HashSet<Digest>) -> anyho
 }
 
 fn cleanup_layer_locks(storage: &StorageRemove) -> anyhow::Result<()> {
-    for layer_digest in storage.read_layer_lock_digests()? {
-        let layer_digest = layer_digest.context("failed to read layer lock digest")?;
+    let lock_digests = storage
+        .read_layer_lock_digests()?
+        .map(|digest| digest.context("failed to read layer lock digest"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    for layer_digest in lock_digests {
         if storage.get_layer_path(&layer_digest).is_some() {
             continue;
         }
@@ -139,14 +150,9 @@ fn cleanup_layer_locks(storage: &StorageRemove) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::digest::tests::test_digest;
-    use crate::storage::tests::storage_remove_in;
-    use std::fs::{self, OpenOptions};
-    use std::os::unix::io::AsRawFd;
-    use std::path::PathBuf;
-    use std::process::Command;
+    use crate::storage::tests::{storage_in, storage_remove_in};
+    use std::fs;
     use temp_dir::TempDir;
-
-    const STORAGE_ENV: &str = "PAKSTAK_PRUNE_LOCK_TEST_STORAGE";
 
     #[test]
     fn prune_preserves_layers_for_active_container_manifest() {
@@ -245,46 +251,19 @@ mod tests {
             fs::create_dir_all(layers_path.join(digest.to_string())).unwrap();
         }
 
-        let lock = libc::flock {
-            l_type: libc::F_RDLCK as libc::c_short,
-            l_whence: libc::SEEK_SET as libc::c_short,
-            l_start: 0,
-            l_len: 0,
-            l_pid: 0,
-        };
+        // Hold shared layer locks like a running sandbox does, via the same
+        // acquisition path `run` uses. The files keep the locks alive after
+        // the Read-mode storage is dropped, so `prune` can run in-process.
+        let storage = storage_in(&temp_dir).unwrap();
         let lock_files: Vec<_> = locked_layer_digests
             .iter()
-            .map(|digest| {
-                let lock_file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(layer_locks_path.join(digest.to_string()))
-                    .unwrap();
-                assert_eq!(
-                    unsafe { libc::fcntl(lock_file.as_raw_fd(), libc::F_SETLK, &lock) },
-                    0
-                );
-                lock_file
-            })
+            .map(|digest| storage.lock_layer_shared(digest).unwrap())
             .collect();
+        drop(storage);
 
-        let output = Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("prune::tests::prune_locked_layers_child")
-            .arg("--ignored")
-            .env(STORAGE_ENV, temp_dir.path())
-            .output()
-            .unwrap();
+        let storage = storage_remove_in(&temp_dir).unwrap();
+        prune(&storage).unwrap();
 
-        assert!(
-            output.status.success(),
-            "child test failed with status {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
         assert_eq!(lock_files.len(), locked_layer_digests.len());
         for digest in &locked_layer_digests {
             assert!(
@@ -310,16 +289,5 @@ mod tests {
                 digest
             );
         }
-    }
-
-    #[test]
-    #[ignore = "helper test run by prune_ignores_locked_layers"]
-    fn prune_locked_layers_child() {
-        let Some(storage_parent) = std::env::var_os(STORAGE_ENV) else {
-            return;
-        };
-        let storage = storage_remove_in(PathBuf::from(storage_parent)).unwrap();
-
-        prune(&storage).unwrap();
     }
 }

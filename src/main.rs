@@ -31,8 +31,8 @@ struct Cli {
 enum Command {
     /// Fetch and install an OCI image.
     Install {
-        /// User-defined container name,
-        /// must be unique, start with an ASCII letter or number, and only contain ASCII letters,
+        /// User-defined container name.
+        /// Must be unique, start with an ASCII letter or number, and only contain ASCII letters,
         /// numbers, dots, underscores, and dashes.
         container: ContainerName,
         /// Image reference to install, with an explicit tag or digest,
@@ -78,7 +78,7 @@ enum Command {
             )
         )]
         containers: Vec<ContainerName>,
-        /// Command and arguments that are passed to the Bubblewrap.
+        /// Command and arguments that are passed to Bubblewrap.
         #[arg(required = true, last = true)]
         command: Vec<String>,
     },

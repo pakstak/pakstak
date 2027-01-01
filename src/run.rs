@@ -2,17 +2,18 @@ use crate::container::ContainerName;
 use crate::manifest::Descriptor;
 use crate::storage::Storage;
 use anyhow::{Context as _, bail};
+use std::fs::File;
+use std::io;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
-
-const LAYER_LOCKS_DIR: &str = "/tmp/.layer_locks";
 
 pub fn run(
     storage: &Storage,
     containers: Vec<ContainerName>,
     command: Vec<String>,
 ) -> anyhow::Result<()> {
-    let mut bwrap = build_bwrap_command(storage, containers, command)?;
+    let (mut bwrap, _layer_locks) = build_bwrap_command(storage, containers, command)?;
 
     Err(bwrap.exec()).context("failed to replace process with bwrap")
 }
@@ -21,7 +22,7 @@ fn build_bwrap_command(
     storage: &Storage,
     containers: Vec<ContainerName>,
     command: Vec<String>,
-) -> anyhow::Result<Command> {
+) -> anyhow::Result<(Command, Vec<File>)> {
     if containers.is_empty() {
         bail!("at least one container required");
     }
@@ -34,6 +35,16 @@ fn build_bwrap_command(
 
     let mut bwrap = Command::new("bwrap");
 
+    // Unsharing PID namespace is required for the layer locks:
+    // bwrap's reaper holds those fds as PID 1 of
+    // the sandbox PID namespace, so killing it makes the kernel kill every
+    // sandbox process, and orphaned sandbox processes reparent to it, keeping
+    // its wait alive until the namespace is empty (daemonized payloads
+    // included). With a shared PID namespace the reaper would be an ordinary
+    // process: killing it would release the locks while a reparented payload
+    // keeps running.
+    //
+    // Other namespaces unshared as a safe default.
     bwrap.arg("--clearenv").arg("--unshare-all");
 
     let get_layer_path = |layer: &Descriptor| {
@@ -42,16 +53,28 @@ fn build_bwrap_command(
             .with_context(|| format!("layer {} is missing; install the image first", layer.digest))
     };
 
-    let layer_lock_paths = layers
-        .iter()
-        .enumerate()
-        .map(|(index, layer)| {
-            Ok((
-                storage.create_layer_lock_file(&layer.digest)?,
-                format!("{}/{}", LAYER_LOCKS_DIR, index),
-            ))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    // Shared flock per layer lock file, handed to `bwrap` as --sync-fd so the
+    // lock survives exec and lasts until sandbox exit (full rationale in the
+    // storage.rs top comment). CLOEXEC must be cleared for that, and the
+    // files must be kept alive until exec.
+    let mut layer_locks = Vec::new();
+    for layer in &layers {
+        let file = storage.lock_layer_shared(&layer.digest)?;
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags == -1 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!("failed to get flags on layer lock for {}", layer.digest)
+            });
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!("failed to clear CLOEXEC on layer lock for {}", layer.digest)
+            });
+        }
+        bwrap.arg("--sync-fd").arg(fd.to_string());
+        layer_locks.push(file);
+    }
 
     match layers.len() {
         0 => bail!("selected containers have no layers"),
@@ -75,22 +98,11 @@ fn build_bwrap_command(
         .arg("--dev")
         .arg("/dev")
         .arg("--tmpfs")
-        .arg("/tmp")
-        .arg("--dir")
-        .arg(LAYER_LOCKS_DIR);
-
-    for (host_path, sandbox_path) in &layer_lock_paths {
-        bwrap
-            .arg("--ro-bind")
-            .arg(host_path)
-            .arg(sandbox_path)
-            .arg("--lock-file")
-            .arg(sandbox_path);
-    }
+        .arg("/tmp");
 
     bwrap.args(command);
 
-    Ok(bwrap)
+    Ok((bwrap, layer_locks))
 }
 
 fn read_stacked_layers(
@@ -105,7 +117,7 @@ fn read_stacked_layers(
         let manifest_digest = storage.read_container_manifest_digest(container)?;
         let manifest = storage.read_manifest(&manifest_digest)?;
 
-        // We cannot stack same layer twice - overlayfs layers must not overlap
+        // We cannot stack the same layer twice - overlayfs layers must not overlap
         for new_layer in manifest.layers {
             if layers
                 .iter()
@@ -131,7 +143,7 @@ mod tests {
     use temp_dir::TempDir;
 
     #[test]
-    fn bwrap_locks_each_layer_inside_sandbox() {
+    fn bwrap_passes_layer_lock_fds_as_sync_fd() {
         let temp_dir = TempDir::new().unwrap();
         let storage_path = temp_dir.path().join("storage");
         let storage = storage_in(&temp_dir).unwrap();
@@ -146,46 +158,35 @@ mod tests {
             &[layer_one.clone(), layer_two.clone()],
         );
 
-        let bwrap = build_bwrap_command(
+        let (bwrap, layer_locks) = build_bwrap_command(
             &storage,
             vec![ContainerName::parse("test").unwrap()],
             vec!["/bin/sh".to_string()],
         )
         .unwrap();
-        let args: Vec<OsString> = bwrap.get_args().map(OsString::from).collect();
-        let first_lock_mount = args
-            .iter()
-            .enumerate()
-            .position(|(index, arg)| {
-                arg == "--ro-bind"
-                    && args.get(index + 2) == Some(&OsString::from("/tmp/.layer_locks/0"))
-            })
-            .expect("bwrap args should mount layer locks inside the sandbox");
+        assert_eq!(layer_locks.len(), 2);
 
-        assert_eq!(
-            &args[first_lock_mount..],
-            &[
-                OsString::from("--ro-bind"),
-                storage_path
-                    .join("locks")
-                    .join("layers")
-                    .join(layer_one.to_string())
-                    .into(),
-                OsString::from("/tmp/.layer_locks/0"),
-                OsString::from("--lock-file"),
-                OsString::from("/tmp/.layer_locks/0"),
-                OsString::from("--ro-bind"),
-                storage_path
-                    .join("locks")
-                    .join("layers")
-                    .join(layer_two.to_string())
-                    .into(),
-                OsString::from("/tmp/.layer_locks/1"),
-                OsString::from("--lock-file"),
-                OsString::from("/tmp/.layer_locks/1"),
-                OsString::from("/bin/sh"),
-            ]
-        );
+        let args: Vec<OsString> = bwrap.get_args().map(OsString::from).collect();
+        let first = args
+            .iter()
+            .position(|arg| arg == "--sync-fd")
+            .expect("bwrap args should pass layer lock fds as --sync-fd");
+        let expected: Vec<OsString> = layer_locks
+            .iter()
+            .flat_map(|file| {
+                [
+                    OsString::from("--sync-fd"),
+                    OsString::from(file.as_raw_fd().to_string()),
+                ]
+            })
+            .collect();
+        assert_eq!(&args[first..first + expected.len()], &expected[..]);
+
+        // CLOEXEC must be cleared or the fds (and their locks) would close at exec
+        for file in &layer_locks {
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+            assert_eq!(flags & libc::FD_CLOEXEC, 0);
+        }
     }
 
     #[test]
@@ -221,7 +222,7 @@ mod tests {
             &[app_layer.clone()],
         );
 
-        let bwrap = build_bwrap_command(
+        let (bwrap, _layer_locks) = build_bwrap_command(
             &storage,
             vec![
                 ContainerName::parse("base").unwrap(),

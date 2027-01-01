@@ -7,7 +7,8 @@
 // | Add    | shared       | exclusive     | StorageAdd    |
 // | Remove | exclusive    | exclusive     | StorageRemove |
 //
-// Modes conflict iff they share a file that at least one holds exclusively:
+// Two modes conflict when they lock the same file and at least one holds it
+// exclusively:
 //
 // |        | Read       | Add        | Remove    |
 // |--------|------------|------------|-----------|
@@ -15,15 +16,33 @@
 // | Add    | compatible | conflicts  | conflicts |
 // | Remove | conflicts  | conflicts  | conflicts |
 //
-// Add and Remove exclude each other and themselves: all mutations stage
-// through temporary/ (keyed by bare file name) and mutators wipe it on
-// startup. Read may run alongside Add: publishes are atomic renames ordered
-// layers -> manifest -> container digest, and Add never deletes, so readers
-// see old or new state, never partial. Remove conflicts with everything.
+// Why the matrix above is safe:
 //
-// Separate mechanism: per-layer fcntl locks under locks/layers/ are held by
-// running sandboxes (bwrap --lock-file) and probed by prune via
-// StorageRemove::lock_layer_for_prune.
+// - Mutations stage in temporary/ and publish or remove with one rename(2),
+//   so readers never see partial state.
+// - Adding commands publish layers -> manifest -> container digest.
+// - The digest file is the commit point, written last.
+// - A reader following a digest always finds its data: old digest means old
+//   data still exists (Add never deletes), new digest means new data is
+//   already published.
+// - This is what makes Read+Add concurrency safe.
+// - Remove stays exclusive with everything because deletion is not atomic
+//   for a reader holding a resolved path.
+// - Add and Remove exclude each other and themselves because staged paths in
+//   temporary/ use bare file names and mutators wipe temporary/ on startup.
+//
+// Layer locks, one flock file per layer digest under locks/layers/:
+//
+// - `run` takes a shared flock on the file before exec.
+// - `run` clears CLOEXEC and hands the fd to `bwrap` as --sync-fd.
+// - flock belongs to the open file description, so it survives exec and fork.
+// - `bwrap` keeps the fd open in its init process until sandbox exit; that
+//   process is PID 1 of the sandbox PID namespace (--unshare-all, run.rs).
+// - The lock is held continuously from before exec to sandbox death.
+// - `prune` probes with an exclusive flock via
+//   StorageRemove::lock_layer_for_prune and skips locked layers.
+// - Storage-wide locks are close-on-exec and release at exec, so `prune` can
+//   run while sandboxes are alive.
 
 use crate::container::ContainerName;
 use crate::digest::{self, Digest, DigestVerifier};
@@ -38,7 +57,7 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufReader, Read};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::AsRawFd as _;
 use std::path::{Component, Path, PathBuf};
 use tar::Archive;
 
@@ -218,10 +237,23 @@ impl Storage {
         layer_path.is_dir().then_some(layer_path)
     }
 
-    pub fn create_layer_lock_file(&self, digest: &Digest) -> anyhow::Result<PathBuf> {
+    // Creates the layer lock file if missing and takes a shared flock on it.
+    // `run` clears CLOEXEC on the returned fd and passes it to `bwrap` as
+    // --sync-fd, so the lock survives exec and is held until the sandbox exits.
+    pub fn lock_layer_shared(&self, digest: &Digest) -> anyhow::Result<File> {
         let lock_path = self.layer_lock_path(digest);
-        open_lock_file(&lock_path)?;
-        Ok(lock_path)
+        let file = open_lock_file(&lock_path)?;
+        if let Err(error) = flock(&file, libc::LOCK_SH | libc::LOCK_NB) {
+            let error = match error.kind() {
+                io::ErrorKind::WouldBlock => anyhow::anyhow!("layer {} is locked", digest),
+                _ => anyhow::Error::new(error),
+            };
+            return Err(error.context(format!(
+                "failed to acquire layer lock {}",
+                lock_path.display()
+            )));
+        }
+        Ok(file)
     }
 
     pub fn is_container_taken(&self, container: &ContainerName) -> bool {
@@ -549,7 +581,7 @@ impl StorageRemove {
             Err(error) => return LayerLockResult::Error(error),
         };
 
-        if let Err(error) = try_lock_layer_for_prune(&file) {
+        if let Err(error) = flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
             return match error.kind() {
                 io::ErrorKind::WouldBlock => LayerLockResult::Failed,
                 _ => LayerLockResult::Error(anyhow::Error::new(error).context(format!(
@@ -705,34 +737,23 @@ fn open_lock_file(path: &Path) -> anyhow::Result<File> {
         .with_context(|| format!("failed to open lock file {}", path.display()))
 }
 
-fn try_lock_layer_for_prune(file: &File) -> io::Result<()> {
-    let lock = libc::flock {
-        // Request an exclusive/write lock.
-        l_type: libc::F_WRLCK as libc::c_short,
-        // Interpret `l_start` from the start of the file.
-        l_whence: libc::SEEK_SET as libc::c_short,
-        // Start locking at byte 0.
-        l_start: 0,
-        // Lock from `l_start` through EOF.
-        l_len: 0,
-        // Ignored by F_SETLK; only returned by F_GETLK conflict queries.
-        l_pid: 0,
-    };
-
-    // bwrap --lock-file uses POSIX fcntl locks, so prune must use the same
-    // lock family to observe running sandboxes.
-    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) };
-    if result == -1 {
-        let error = io::Error::last_os_error();
-        // F_SETLK is non-blocking: if another process holds a conflicting
-        // lock, Linux may report either EACCES or EAGAIN, so both mean "locked".
-        if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN)) {
-            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+// Calls flock(2) directly because std's File locking may change mechanism.
+// The lock survives exec/fork and is released when the File is dropped.
+// With LOCK_NB, contention returns ErrorKind::WouldBlock.
+fn flock(file: &File, operation: libc::c_int) -> io::Result<()> {
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(());
         }
-        return Err(error);
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(e) if e == libc::EWOULDBLOCK || e == libc::EAGAIN => {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            _ => return Err(error),
+        }
     }
-
-    Ok(())
 }
 
 fn remove_dir_all_writable(path: &Path) -> anyhow::Result<()> {
@@ -839,15 +860,14 @@ fn acquire_lock(storage_path: &Path, mode: LockMode) -> anyhow::Result<StorageLo
 
     let read_file = open_lock_file(&read_lock_path)?;
     match mode {
-        LockMode::Read | LockMode::Add => read_file.try_lock_shared(),
-        LockMode::Remove => read_file.try_lock(),
+        LockMode::Read | LockMode::Add => flock(&read_file, libc::LOCK_SH | libc::LOCK_NB),
+        LockMode::Remove => flock(&read_file, libc::LOCK_EX | libc::LOCK_NB),
     }
     .with_context(|| format!("failed to acquire lock {}", read_lock_path.display()))?;
 
     let write_file = if matches!(mode, LockMode::Add | LockMode::Remove) {
         let write_file = open_lock_file(&write_lock_path)?;
-        write_file
-            .try_lock()
+        flock(&write_file, libc::LOCK_EX | libc::LOCK_NB)
             .with_context(|| format!("failed to acquire lock {}", write_lock_path.display()))?;
         Some(write_file)
     } else {
@@ -1066,11 +1086,9 @@ pub(crate) mod tests {
     use std::{fs::Permissions, os::unix::fs::symlink};
     use temp_dir::TempDir;
 
-    // Lock for storage initialization.
-    // Is used to set_env and initialize Storage with it;
-    // guard is dropped after that.
-    // This to prevent parallel tests racing with setting the env var
-    // and initializing the storage.
+    // Lock for storage initialization, used to set the env var and initialize
+    // Storage with it. The guard is dropped after that. This prevents parallel
+    // tests from racing to set the env var and initialize the storage.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     pub(crate) fn storage_in(storage_parent: impl AsRef<Path>) -> anyhow::Result<Storage> {
@@ -1350,11 +1368,11 @@ pub(crate) mod tests {
         let locks_path = temp_dir.path().join("storage").join("locks");
 
         let read_lock = open_lock_file(&locks_path.join("storage-read")).unwrap();
-        read_lock.try_lock_shared().unwrap();
-        read_lock.try_lock().unwrap_err();
+        flock(&read_lock, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        flock(&read_lock, libc::LOCK_EX | libc::LOCK_NB).unwrap_err();
 
         let write_lock = open_lock_file(&locks_path.join("storage-write")).unwrap();
-        write_lock.try_lock().unwrap();
+        flock(&write_lock, libc::LOCK_EX | libc::LOCK_NB).unwrap();
     }
 
     #[test]
@@ -1382,12 +1400,12 @@ pub(crate) mod tests {
         let locks_path = temp_dir.path().join("storage").join("locks");
 
         let read_lock = open_lock_file(&locks_path.join("storage-read")).unwrap();
-        read_lock.try_lock_shared().unwrap();
-        read_lock.try_lock().unwrap_err();
+        flock(&read_lock, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        flock(&read_lock, libc::LOCK_EX | libc::LOCK_NB).unwrap_err();
 
         let write_lock = open_lock_file(&locks_path.join("storage-write")).unwrap();
-        write_lock.try_lock_shared().unwrap_err();
-        write_lock.try_lock().unwrap_err();
+        flock(&write_lock, libc::LOCK_SH | libc::LOCK_NB).unwrap_err();
+        flock(&write_lock, libc::LOCK_EX | libc::LOCK_NB).unwrap_err();
     }
 
     #[test]
@@ -1410,16 +1428,16 @@ pub(crate) mod tests {
 
         let locks_path = temp_dir.path().join("storage").join("locks");
         let read_lock = open_lock_file(&locks_path.join("storage-read")).unwrap();
-        read_lock.try_lock_shared().unwrap_err();
-        read_lock.try_lock().unwrap_err();
+        flock(&read_lock, libc::LOCK_SH | libc::LOCK_NB).unwrap_err();
+        flock(&read_lock, libc::LOCK_EX | libc::LOCK_NB).unwrap_err();
 
         let write_lock = open_lock_file(&locks_path.join("storage-write")).unwrap();
-        write_lock.try_lock_shared().unwrap_err();
-        write_lock.try_lock().unwrap_err();
+        flock(&write_lock, libc::LOCK_SH | libc::LOCK_NB).unwrap_err();
+        flock(&write_lock, libc::LOCK_EX | libc::LOCK_NB).unwrap_err();
     }
 
     #[test]
-    fn create_layer_lock_file_does_not_truncate_existing_lock() {
+    fn lock_layer_shared_does_not_truncate_existing_lock() {
         let temp_dir = TempDir::new().unwrap();
         let storage = storage_in(&temp_dir).unwrap();
         let lock_path = temp_dir
@@ -1431,13 +1449,71 @@ pub(crate) mod tests {
         ensure_parent_dir(&lock_path).unwrap();
         fs::write(&lock_path, b"existing layer lock contents").unwrap();
 
-        storage
-            .create_layer_lock_file(&test_digest("layer"))
-            .unwrap();
+        storage.lock_layer_shared(&test_digest("layer")).unwrap();
 
         assert_eq!(
             fs::read(&lock_path).unwrap(),
             b"existing layer lock contents"
+        );
+    }
+
+    #[test]
+    fn lock_layer_shared_is_shared_and_blocks_exclusive() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = storage_in(&temp_dir).unwrap();
+        let digest = test_digest("layer");
+        let lock_path = temp_dir
+            .path()
+            .join("storage")
+            .join("locks")
+            .join("layers")
+            .join(digest.to_string());
+
+        let held = storage.lock_layer_shared(&digest).unwrap();
+
+        // a shared lock on a separately opened fd is compatible
+        let other = open_lock_file(&lock_path).unwrap();
+        flock(&other, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+
+        // an exclusive probe on a separate fd conflicts, even in the same
+        // process: flock locks belong to open file descriptions, not processes
+        let probe = open_lock_file(&lock_path).unwrap();
+        assert_eq!(
+            flock(&probe, libc::LOCK_EX | libc::LOCK_NB)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        drop(other);
+        drop(probe);
+        drop(held);
+
+        // after release, an exclusive probe succeeds
+        let probe = open_lock_file(&lock_path).unwrap();
+        flock(&probe, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+    }
+
+    #[test]
+    fn lock_layer_shared_fails_on_existing_exclusive_lock() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = storage_in(&temp_dir).unwrap();
+        let digest = test_digest("layer");
+        let lock_path = temp_dir
+            .path()
+            .join("storage")
+            .join("locks")
+            .join("layers")
+            .join(digest.to_string());
+        let lock_file = open_lock_file(&lock_path).unwrap();
+        flock(&lock_file, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+
+        let error = storage.lock_layer_shared(&digest).unwrap_err();
+        let message = format!("{:#}", error);
+        assert!(
+            message.contains(&format!("layer {} is locked", digest)),
+            "unexpected error: {}",
+            message
         );
     }
 
@@ -1469,57 +1545,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn layer_lock_for_prune_fails_on_existing_lock() {
+    fn layer_lock_for_prune_fails_on_existing_shared_lock() {
         let temp_dir = TempDir::new().unwrap();
-        let storage_path = temp_dir.path().join("storage");
-        let lock_path = storage_path
+        let storage_remove = storage_remove_in(&temp_dir).unwrap();
+        let digest = test_digest("layer");
+        let lock_path = temp_dir
+            .path()
+            .join("storage")
             .join("locks")
             .join("layers")
-            .join(test_digest("layer").to_string());
+            .join(digest.to_string());
         ensure_parent_dir(&lock_path).unwrap();
-        let lock_file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .unwrap();
-        let lock = libc::flock {
-            l_type: libc::F_RDLCK as libc::c_short,
-            l_whence: libc::SEEK_SET as libc::c_short,
-            l_start: 0,
-            l_len: 0,
-            l_pid: 0,
-        };
-        let result = unsafe { libc::fcntl(lock_file.as_raw_fd(), libc::F_SETLK, &lock) };
-        assert_eq!(result, 0);
+        let lock_file = open_lock_file(&lock_path).unwrap();
+        flock(&lock_file, libc::LOCK_SH | libc::LOCK_NB).unwrap();
 
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("storage::tests::layer_lock_for_prune_child_observes_shared_fcntl_lock")
-            .arg("--ignored")
-            .env("PAKSTAK_FCNTL_LAYER_LOCK_TEST_STORAGE", temp_dir.path())
-            .output()
-            .unwrap();
-
-        assert!(
-            output.status.success(),
-            "child test failed with status {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
-    #[ignore = "helper test run by layer_lock_for_prune_fails_on_existing_lock"]
-    fn layer_lock_for_prune_child_observes_shared_fcntl_lock() {
-        let Some(storage_parent) = env::var_os("PAKSTAK_FCNTL_LAYER_LOCK_TEST_STORAGE") else {
-            return;
-        };
-        let storage_remove = storage_remove_in(PathBuf::from(storage_parent)).unwrap();
-
-        match storage_remove.lock_layer_for_prune(&test_digest("layer")) {
+        // a separately opened fd conflicts even within the same process,
+        // because flock locks belong to open file descriptions, not processes
+        match storage_remove.lock_layer_for_prune(&digest) {
             LayerLockResult::Failed => {}
             LayerLockResult::Acquired(_) => panic!("prune unexpectedly acquired a locked layer"),
             LayerLockResult::Error(error) => {
