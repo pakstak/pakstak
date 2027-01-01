@@ -2,7 +2,7 @@ use crate::auth;
 use crate::digest::{self, Digest};
 use crate::manifest::{FetchedManifest, ImageIndex, ImageManifest};
 use crate::reference::{Reference, Specifier};
-use crate::storage::StorageMutable;
+use crate::storage::StorageAdd;
 use anyhow::{Context as _, bail};
 use std::collections::HashMap;
 use std::env;
@@ -90,7 +90,7 @@ impl RegistryClient {
 
     pub fn fetch_image(
         &mut self,
-        storage: &StorageMutable,
+        storage: &StorageAdd,
         reference: &Reference,
         repair: bool,
     ) -> anyhow::Result<FetchedManifest> {
@@ -313,7 +313,7 @@ impl RegistryClient {
 
     fn fetch_layers(
         &mut self,
-        storage: &StorageMutable,
+        storage: &StorageAdd,
         reference: &Reference,
         fetched_manifest: &FetchedManifest,
     ) -> anyhow::Result<()> {

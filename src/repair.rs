@@ -2,10 +2,10 @@ use crate::digest;
 use crate::fetch::RegistryClient;
 use crate::manifest::ImageManifest;
 use crate::reference::Specifier;
-use crate::storage::StorageMutable;
+use crate::storage::StorageAdd;
 use anyhow::Context as _;
 
-pub fn repair(storage: &StorageMutable) -> anyhow::Result<()> {
+pub fn repair(storage: &StorageAdd) -> anyhow::Result<()> {
     let mut client = RegistryClient::new();
 
     for container in storage.read_containers()? {

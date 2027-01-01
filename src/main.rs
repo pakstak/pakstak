@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use container::ContainerName;
 use digest::Digest;
 use reference::Reference;
-use storage::{Storage, StorageMutable};
+use storage::{Storage, StorageAdd, StorageRemove};
 
 mod auth;
 mod container;
@@ -89,27 +89,27 @@ fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Install { container, image } => {
-            let storage = StorageMutable::new().context("failed to initialize mutable storage")?;
+            let storage = StorageAdd::new().context("failed to initialize storage")?;
             install::install(&storage, &container, &image)
         }
         Command::Uninstall { container } => {
-            let storage = StorageMutable::new().context("failed to initialize mutable storage")?;
+            let storage = StorageRemove::new().context("failed to initialize storage")?;
             uninstall::uninstall(&storage, &container)
         }
         Command::Update { containers } => {
-            let storage = StorageMutable::new().context("failed to initialize mutable storage")?;
+            let storage = StorageAdd::new().context("failed to initialize storage")?;
             update::update(&storage, containers)
         }
         Command::Switch { container, digest } => {
-            let storage = StorageMutable::new().context("failed to initialize mutable storage")?;
+            let storage = StorageAdd::new().context("failed to initialize storage")?;
             switch::switch(&storage, &container, &digest)
         }
         Command::Prune => {
-            let storage = StorageMutable::new().context("failed to initialize mutable storage")?;
+            let storage = StorageRemove::new().context("failed to initialize storage")?;
             prune::prune(&storage)
         }
         Command::Repair => {
-            let storage = StorageMutable::new().context("failed to initialize mutable storage")?;
+            let storage = StorageAdd::new().context("failed to initialize storage")?;
             repair::repair(&storage)
         }
         Command::Run {

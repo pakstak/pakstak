@@ -2,11 +2,11 @@ use crate::container::ContainerName;
 use crate::digest::Digest;
 use crate::fetch::RegistryClient;
 use crate::reference::Specifier;
-use crate::storage::StorageMutable;
+use crate::storage::StorageAdd;
 use anyhow::Context as _;
 
 pub fn switch(
-    storage: &StorageMutable,
+    storage: &StorageAdd,
     container: &ContainerName,
     digest: &Digest,
 ) -> anyhow::Result<()> {

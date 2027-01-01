@@ -3,8 +3,8 @@ use super::test_server::{MockResponse, MockServer};
 use crate::digest::{Digest, DigestError, VerificationFailed};
 use crate::manifest::FetchedManifest;
 use crate::reference::{Reference, Specifier};
-use crate::storage::StorageMutable;
-use crate::storage::tests::storage_mutable_in;
+use crate::storage::StorageAdd;
+use crate::storage::tests::storage_add_in;
 use temp_dir::TempDir;
 
 const REPOSITORY: &str = "test/image";
@@ -23,7 +23,7 @@ fn manifest_and_layer() {
     server.respond(MockResponse::ok(layer).header("Content-Type", "application/octet-stream"));
 
     let temp_dir = TempDir::new().unwrap();
-    let storage = storage_mutable_in(temp_dir.path()).unwrap();
+    let storage = storage_add_in(temp_dir.path()).unwrap();
     let fetched = fetch(&server, &storage, Specifier::Tag("latest".to_owned())).unwrap();
 
     assert_eq!(fetched.digest, manifest_digest);
@@ -88,7 +88,7 @@ fn manifest_digest_mismatch(header_digest: Option<Digest>, requested_digest: Opt
     server.respond(manifest_response(manifest, response_digest));
 
     let temp_dir = TempDir::new().unwrap();
-    let storage = storage_mutable_in(temp_dir.path()).unwrap();
+    let storage = storage_add_in(temp_dir.path()).unwrap();
     let error = fetch(&server, &storage, specifier)
         .err()
         .expect("fetch unexpectedly succeeded");
@@ -137,7 +137,7 @@ fn failed_layer(
     server.respond(MockResponse::ok(layer).header("Content-Type", "application/octet-stream"));
 
     let temp_dir = TempDir::new().unwrap();
-    let storage = storage_mutable_in(temp_dir.path()).unwrap();
+    let storage = storage_add_in(temp_dir.path()).unwrap();
     let error = fetch(&server, &storage, Specifier::Tag("latest".to_owned()))
         .err()
         .expect("fetch unexpectedly succeeded");
@@ -175,7 +175,7 @@ fn later_layer_failure() {
     );
 
     let temp_dir = TempDir::new().unwrap();
-    let storage = storage_mutable_in(temp_dir.path()).unwrap();
+    let storage = storage_add_in(temp_dir.path()).unwrap();
     let error = fetch(&server, &storage, Specifier::Tag("latest".to_owned()))
         .err()
         .expect("fetch unexpectedly succeeded");
@@ -204,7 +204,7 @@ fn manifest_with_traversal_layer_digest_is_rejected() {
     server.respond(manifest_response(manifest, &manifest_digest));
 
     let temp_dir = TempDir::new().unwrap();
-    let storage = storage_mutable_in(temp_dir.path()).unwrap();
+    let storage = storage_add_in(temp_dir.path()).unwrap();
     let error = fetch(&server, &storage, Specifier::Tag("latest".to_owned()))
         .err()
         .expect("fetch unexpectedly succeeded");
@@ -232,7 +232,7 @@ fn manifest_response(manifest: Vec<u8>, digest: &Digest) -> MockResponse {
 
 fn fetch(
     server: &MockServer,
-    storage: &StorageMutable,
+    storage: &StorageAdd,
     specifier: Specifier,
 ) -> anyhow::Result<FetchedManifest> {
     let mut reference =
@@ -299,7 +299,7 @@ fn manifest_exceeding_size_limit_is_rejected() {
     server.respond(manifest_response(body, &manifest_digest));
 
     let temp_dir = TempDir::new().unwrap();
-    let storage = storage_mutable_in(temp_dir.path()).unwrap();
+    let storage = storage_add_in(temp_dir.path()).unwrap();
     let error = fetch(&server, &storage, Specifier::Tag("latest".to_owned()))
         .err()
         .expect("fetch unexpectedly succeeded");

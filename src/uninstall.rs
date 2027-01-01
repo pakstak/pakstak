@@ -1,8 +1,8 @@
 use crate::container::ContainerName;
-use crate::storage::StorageMutable;
+use crate::storage::StorageRemove;
 use anyhow::Context as _;
 
-pub fn uninstall(storage: &StorageMutable, container: &ContainerName) -> anyhow::Result<()> {
+pub fn uninstall(storage: &StorageRemove, container: &ContainerName) -> anyhow::Result<()> {
     storage
         .remove_container(container)
         .with_context(|| format!("failed to uninstall container `{}`", container))?;

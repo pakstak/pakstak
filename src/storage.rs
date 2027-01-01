@@ -1,3 +1,30 @@
+// Storage locking: two flock files under locks/, always acquired in fixed
+// order: storage-read, then storage-write.
+//
+// | Mode   | storage-read | storage-write | Holder        |
+// |--------|--------------|---------------|---------------|
+// | Read   | shared       | -             | Storage       |
+// | Add    | shared       | exclusive     | StorageAdd    |
+// | Remove | exclusive    | exclusive     | StorageRemove |
+//
+// Modes conflict iff they share a file that at least one holds exclusively:
+//
+// |        | Read       | Add        | Remove    |
+// |--------|------------|------------|-----------|
+// | Read   | compatible | compatible | conflicts |
+// | Add    | compatible | conflicts  | conflicts |
+// | Remove | conflicts  | conflicts  | conflicts |
+//
+// Add and Remove exclude each other and themselves: all mutations stage
+// through temporary/ (keyed by bare file name) and mutators wipe it on
+// startup. Read may run alongside Add: publishes are atomic renames ordered
+// layers -> manifest -> container digest, and Add never deletes, so readers
+// see old or new state, never partial. Remove conflicts with everything.
+//
+// Separate mechanism: per-layer fcntl locks under locks/layers/ are held by
+// running sandboxes (bwrap --lock-file) and probed by prune via
+// StorageRemove::lock_layer_for_prune.
+
 use crate::container::ContainerName;
 use crate::digest::{self, Digest, DigestVerifier};
 use crate::fetch::LayerFormat;
@@ -41,7 +68,7 @@ pub struct Storage {
 
 impl Storage {
     pub fn new() -> anyhow::Result<Self> {
-        Self::new_with_lock(LockMode::Shared)
+        Self::new_with_lock(LockMode::Read)
     }
 
     fn new_with_lock(lock_mode: LockMode) -> anyhow::Result<Self> {
@@ -55,6 +82,28 @@ impl Storage {
             storage_path,
             _lock,
         })
+    }
+
+    // Clears stale staged files. Callers must hold Add or Remove, which are
+    // exclusive with all other mutators, so no other process has files staged
+    // in temporary/.
+    fn reset_temporary_path(&self) -> anyhow::Result<()> {
+        if self.temporary_path.exists() {
+            remove_dir_all_writable(&self.temporary_path).with_context(|| {
+                format!(
+                    "failed to remove temporary directory {}",
+                    self.temporary_path.display()
+                )
+            })?;
+        }
+        fs::create_dir_all(&self.temporary_path).with_context(|| {
+            format!(
+                "failed to create temporary directory {}",
+                self.temporary_path.display()
+            )
+        })?;
+
+        Ok(())
     }
 
     pub fn read_container_manifest_digest(
@@ -256,30 +305,18 @@ impl Storage {
     }
 }
 
+// Add lock mode: reading plus publishing new manifests, layers, and
+// containers. Compatible with Storage readers; exclusive with other Add and
+// Remove holders. See the locking comment at the top of this file.
 #[derive(Debug)]
-pub struct StorageMutable {
+pub struct StorageAdd {
     storage: Storage,
 }
 
-impl StorageMutable {
+impl StorageAdd {
     pub fn new() -> anyhow::Result<Self> {
-        let storage = Storage::new_with_lock(LockMode::Exclusive)?;
-
-        // Clear temporary directory
-        if storage.temporary_path.exists() {
-            remove_dir_all_writable(&storage.temporary_path).with_context(|| {
-                format!(
-                    "failed to remove temporary directory {}",
-                    storage.temporary_path.display()
-                )
-            })?;
-        }
-        fs::create_dir_all(&storage.temporary_path).with_context(|| {
-            format!(
-                "failed to create temporary directory {}",
-                storage.temporary_path.display()
-            )
-        })?;
+        let storage = Storage::new_with_lock(LockMode::Add)?;
+        storage.reset_temporary_path()?;
 
         Ok(Self { storage })
     }
@@ -301,10 +338,6 @@ impl StorageMutable {
         self.storage.read_containers()
     }
 
-    pub fn read_manifest(&self, digest: &Digest) -> anyhow::Result<ImageManifest> {
-        self.storage.read_manifest(digest)
-    }
-
     pub fn read_manifest_bytes(&self, digest: &Digest) -> anyhow::Result<Vec<u8>> {
         self.storage.read_manifest_bytes(digest)
     }
@@ -315,57 +348,8 @@ impl StorageMutable {
         self.storage.read_manifest_digests()
     }
 
-    pub fn read_layer_digests(
-        &self,
-    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Digest>> + '_> {
-        self.storage.read_layer_digests()
-    }
-
     pub fn get_layer_path(&self, digest: &Digest) -> Option<PathBuf> {
         self.storage.get_layer_path(digest)
-    }
-
-    pub fn lock_layer_for_prune(&self, digest: &Digest) -> LayerLockResult {
-        let lock_path = self.storage.layer_lock_path(digest);
-        let file = match open_lock_file(&lock_path) {
-            Ok(file) => file,
-            Err(error) => return LayerLockResult::Error(error),
-        };
-
-        if let Err(error) = try_lock_layer_for_prune(&file) {
-            return match error.kind() {
-                io::ErrorKind::WouldBlock => LayerLockResult::Failed,
-                _ => LayerLockResult::Error(anyhow::Error::new(error).context(format!(
-                    "failed to acquire layer lock {}",
-                    lock_path.display()
-                ))),
-            };
-        }
-
-        LayerLockResult::Acquired(LayerLock {
-            _file: file,
-            path: lock_path,
-        })
-    }
-
-    pub fn read_layer_lock_digests(
-        &self,
-    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Digest>> + '_> {
-        let layer_locks_path = self.storage.layer_locks_path();
-        Ok(read_dir_entries(layer_locks_path, "layer locks")?
-            .filter_map(|entry| match entry {
-                Ok(entry) if entry.path().is_file() => Some(Ok(entry)),
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .map(|entry| {
-                let entry = entry?;
-                let name = entry.file_name().into_string().map_err(|name| {
-                    anyhow::anyhow!("layer lock name {:?} is not valid UTF-8", name)
-                })?;
-                Digest::parse(&name)
-                    .with_context(|| format!("invalid layer lock file {}", entry.path().display()))
-            }))
     }
 
     pub fn is_container_taken(&self, container: &ContainerName) -> bool {
@@ -440,25 +424,6 @@ impl StorageMutable {
         self.publish_directory(&temporary_container_path, &container_path)
     }
 
-    pub fn remove_container(&self, container: &ContainerName) -> anyhow::Result<()> {
-        self.ensure_container_installed(container)?;
-        let container_path = self.storage.container_path(container);
-
-        self.remove_directory(&container_path, "container")
-    }
-
-    pub fn remove_manifest(&self, digest: &Digest) -> anyhow::Result<()> {
-        let manifest_path = self.storage.manifest_path(digest);
-        self.remove_file(&manifest_path, "manifest")
-            .with_context(|| format!("failed to remove manifest {}", digest))
-    }
-
-    pub fn remove_layer(&self, digest: &Digest) -> anyhow::Result<()> {
-        let layer_path = self.storage.layer_path(digest);
-        self.remove_directory(&layer_path, "layer")
-            .with_context(|| format!("failed to remove layer {}", digest))
-    }
-
     pub fn write_layer(
         &self,
         digest: &Digest,
@@ -525,6 +490,118 @@ impl StorageMutable {
                 output_path.display()
             )
         })
+    }
+}
+
+// Remove lock mode: reading plus removing containers, manifests, and layers.
+// Conflicts with every other mode. See the locking comment at the top of this
+// file.
+#[derive(Debug)]
+pub struct StorageRemove {
+    storage: Storage,
+}
+
+impl StorageRemove {
+    pub fn new() -> anyhow::Result<Self> {
+        let storage = Storage::new_with_lock(LockMode::Remove)?;
+        storage.reset_temporary_path()?;
+
+        Ok(Self { storage })
+    }
+
+    pub fn read_container_manifest_digest(
+        &self,
+        container: &ContainerName,
+    ) -> anyhow::Result<Digest> {
+        self.storage.read_container_manifest_digest(container)
+    }
+
+    pub fn read_containers(
+        &self,
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<ContainerName>> + '_> {
+        self.storage.read_containers()
+    }
+
+    pub fn read_manifest(&self, digest: &Digest) -> anyhow::Result<ImageManifest> {
+        self.storage.read_manifest(digest)
+    }
+
+    pub fn read_manifest_digests(
+        &self,
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Digest>> + '_> {
+        self.storage.read_manifest_digests()
+    }
+
+    pub fn read_layer_digests(
+        &self,
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Digest>> + '_> {
+        self.storage.read_layer_digests()
+    }
+
+    pub fn get_layer_path(&self, digest: &Digest) -> Option<PathBuf> {
+        self.storage.get_layer_path(digest)
+    }
+
+    pub fn lock_layer_for_prune(&self, digest: &Digest) -> LayerLockResult {
+        let lock_path = self.storage.layer_lock_path(digest);
+        let file = match open_lock_file(&lock_path) {
+            Ok(file) => file,
+            Err(error) => return LayerLockResult::Error(error),
+        };
+
+        if let Err(error) = try_lock_layer_for_prune(&file) {
+            return match error.kind() {
+                io::ErrorKind::WouldBlock => LayerLockResult::Failed,
+                _ => LayerLockResult::Error(anyhow::Error::new(error).context(format!(
+                    "failed to acquire layer lock {}",
+                    lock_path.display()
+                ))),
+            };
+        }
+
+        LayerLockResult::Acquired(LayerLock {
+            _file: file,
+            path: lock_path,
+        })
+    }
+
+    pub fn read_layer_lock_digests(
+        &self,
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Digest>> + '_> {
+        let layer_locks_path = self.storage.layer_locks_path();
+        Ok(read_dir_entries(layer_locks_path, "layer locks")?
+            .filter_map(|entry| match entry {
+                Ok(entry) if entry.path().is_file() => Some(Ok(entry)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .map(|entry| {
+                let entry = entry?;
+                let name = entry.file_name().into_string().map_err(|name| {
+                    anyhow::anyhow!("layer lock name {:?} is not valid UTF-8", name)
+                })?;
+                Digest::parse(&name)
+                    .with_context(|| format!("invalid layer lock file {}", entry.path().display()))
+            }))
+    }
+
+    pub fn remove_container(&self, container: &ContainerName) -> anyhow::Result<()> {
+        self.storage.ensure_container_installed(container)?;
+        let container_path = self.storage.container_path(container);
+
+        self.remove_directory(&container_path, "container")
+    }
+
+    pub fn remove_manifest(&self, digest: &Digest) -> anyhow::Result<()> {
+        let manifest_path = self.storage.manifest_path(digest);
+        self.remove_file(&manifest_path, "manifest")
+            .with_context(|| format!("failed to remove manifest {}", digest))
+    }
+
+    pub fn remove_layer(&self, digest: &Digest) -> anyhow::Result<()> {
+        let layer_path = self.storage.layer_path(digest);
+        self.remove_directory(&layer_path, "layer")
+            .with_context(|| format!("failed to remove layer {}", digest))
     }
 
     fn remove_file(&self, path: &Path, kind: &str) -> anyhow::Result<()> {
@@ -734,13 +811,15 @@ pub enum LayerLockResult {
 
 #[derive(Debug)]
 struct StorageLock {
-    _file: File,
+    _read_file: File,
+    _write_file: Option<File>,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum LockMode {
-    Shared,
-    Exclusive,
+    Read,
+    Add,
+    Remove,
 }
 
 fn acquire_lock(storage_path: &Path, mode: LockMode) -> anyhow::Result<StorageLock> {
@@ -751,18 +830,34 @@ fn acquire_lock(storage_path: &Path, mode: LockMode) -> anyhow::Result<StorageLo
         )
     })?;
 
-    let lock_path = storage_path.join("locks").join("storage");
-    let file = open_lock_file(&lock_path)?;
-    // `locks/storage` serializes access to the storage directory. Readers hold a
-    // shared lock, while mutating commands hold an exclusive lock so they cannot
-    // publish partial state while another process is reading.
-    match mode {
-        LockMode::Shared => file.try_lock_shared(),
-        LockMode::Exclusive => file.try_lock(),
-    }
-    .with_context(|| format!("failed to acquire lock {}", lock_path.display()))?;
+    // See the locking comment at the top of this file for the conflict matrix.
+    // Files are always acquired in the fixed order storage-read, then
+    // storage-write.
+    let locks_path = storage_path.join("locks");
+    let read_lock_path = locks_path.join("storage-read");
+    let write_lock_path = locks_path.join("storage-write");
 
-    Ok(StorageLock { _file: file })
+    let read_file = open_lock_file(&read_lock_path)?;
+    match mode {
+        LockMode::Read | LockMode::Add => read_file.try_lock_shared(),
+        LockMode::Remove => read_file.try_lock(),
+    }
+    .with_context(|| format!("failed to acquire lock {}", read_lock_path.display()))?;
+
+    let write_file = if matches!(mode, LockMode::Add | LockMode::Remove) {
+        let write_file = open_lock_file(&write_lock_path)?;
+        write_file
+            .try_lock()
+            .with_context(|| format!("failed to acquire lock {}", write_lock_path.display()))?;
+        Some(write_file)
+    } else {
+        None
+    };
+
+    Ok(StorageLock {
+        _read_file: read_file,
+        _write_file: write_file,
+    })
 }
 
 fn extract_layer(
@@ -988,16 +1083,26 @@ pub(crate) mod tests {
         Storage::new()
     }
 
-    pub(crate) fn storage_mutable_in(
-        storage_parent: impl AsRef<Path>,
-    ) -> anyhow::Result<StorageMutable> {
+    pub(crate) fn storage_add_in(storage_parent: impl AsRef<Path>) -> anyhow::Result<StorageAdd> {
         let storage_path = storage_parent.as_ref().join("storage");
 
         let _guard = ENV_LOCK.lock().unwrap();
         unsafe {
             env::set_var("PAKSTAK_STORAGE_PATH", &storage_path);
         }
-        StorageMutable::new()
+        StorageAdd::new()
+    }
+
+    pub(crate) fn storage_remove_in(
+        storage_parent: impl AsRef<Path>,
+    ) -> anyhow::Result<StorageRemove> {
+        let storage_path = storage_parent.as_ref().join("storage");
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        unsafe {
+            env::set_var("PAKSTAK_STORAGE_PATH", &storage_path);
+        }
+        StorageRemove::new()
     }
 
     #[test]
@@ -1172,7 +1277,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn storage_creates_lock_file() {
+    fn storage_creates_lock_files() {
         let temp_dir = TempDir::new().unwrap();
         let _storage = storage_in(&temp_dir).unwrap();
 
@@ -1181,19 +1286,39 @@ pub(crate) mod tests {
                 .path()
                 .join("storage")
                 .join("locks")
+                .join("storage-read")
+                .is_file()
+        );
+
+        let temp_dir = TempDir::new().unwrap();
+        let _storage_add = storage_add_in(&temp_dir).unwrap();
+
+        assert!(
+            temp_dir
+                .path()
                 .join("storage")
+                .join("locks")
+                .join("storage-read")
+                .is_file()
+        );
+        assert!(
+            temp_dir
+                .path()
+                .join("storage")
+                .join("locks")
+                .join("storage-write")
                 .is_file()
         );
     }
 
     #[test]
-    fn storage_lock_file_is_not_truncated_when_opened() {
+    fn storage_read_lock_file_is_not_truncated_when_opened() {
         let temp_dir = TempDir::new().unwrap();
         let lock_path = temp_dir
             .path()
             .join("storage")
             .join("locks")
-            .join("storage");
+            .join("storage-read");
         ensure_parent_dir(&lock_path).unwrap();
         fs::write(&lock_path, b"existing lock contents").unwrap();
 
@@ -1203,53 +1328,94 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn storage_holds_shared_lock_on_lock_file() {
+    fn storage_write_lock_file_is_not_truncated_when_opened() {
+        let temp_dir = TempDir::new().unwrap();
+        let lock_path = temp_dir
+            .path()
+            .join("storage")
+            .join("locks")
+            .join("storage-write");
+        ensure_parent_dir(&lock_path).unwrap();
+        fs::write(&lock_path, b"existing lock contents").unwrap();
+
+        let _storage_add = storage_add_in(&temp_dir).unwrap();
+
+        assert_eq!(fs::read(&lock_path).unwrap(), b"existing lock contents");
+    }
+
+    #[test]
+    fn read_lock_is_shared_and_leaves_write_lock_free() {
         let temp_dir = TempDir::new().unwrap();
         let _storage = storage_in(&temp_dir).unwrap();
-        let lock_file = File::open(
-            temp_dir
-                .path()
-                .join("storage")
-                .join("locks")
-                .join("storage"),
-        )
-        .unwrap();
+        let locks_path = temp_dir.path().join("storage").join("locks");
 
-        lock_file.try_lock_shared().unwrap();
-        lock_file.try_lock().unwrap_err();
+        let read_lock = open_lock_file(&locks_path.join("storage-read")).unwrap();
+        read_lock.try_lock_shared().unwrap();
+        read_lock.try_lock().unwrap_err();
+
+        let write_lock = open_lock_file(&locks_path.join("storage-write")).unwrap();
+        write_lock.try_lock().unwrap();
     }
 
     #[test]
-    fn storage_mutable_holds_exclusive_lock_on_lock_file() {
+    fn read_locks_are_compatible_with_each_other() {
         let temp_dir = TempDir::new().unwrap();
-        let _storage_mutable = storage_mutable_in(&temp_dir).unwrap();
-        let lock_file = File::open(
-            temp_dir
-                .path()
-                .join("storage")
-                .join("locks")
-                .join("storage"),
-        )
-        .unwrap();
-
-        lock_file.try_lock_shared().unwrap_err();
-        lock_file.try_lock().unwrap_err();
+        let _first = storage_in(&temp_dir).unwrap();
+        let _second = storage_in(&temp_dir).unwrap();
     }
 
     #[test]
-    fn storage_mutable_rejects_existing_storage() {
+    fn add_lock_is_compatible_with_read_lock() {
         let temp_dir = TempDir::new().unwrap();
         let _storage = storage_in(&temp_dir).unwrap();
+        let _storage_add = storage_add_in(&temp_dir).unwrap();
 
-        storage_mutable_in(&temp_dir).unwrap_err();
+        let temp_dir = TempDir::new().unwrap();
+        let _storage_add = storage_add_in(&temp_dir).unwrap();
+        let _storage = storage_in(&temp_dir).unwrap();
     }
 
     #[test]
-    fn storage_rejects_existing_storage_mutable() {
+    fn add_lock_holds_read_lock_shared_and_write_lock_exclusive() {
         let temp_dir = TempDir::new().unwrap();
-        let _storage_mutable = storage_mutable_in(&temp_dir).unwrap();
+        let _storage_add = storage_add_in(&temp_dir).unwrap();
+        let locks_path = temp_dir.path().join("storage").join("locks");
+
+        let read_lock = open_lock_file(&locks_path.join("storage-read")).unwrap();
+        read_lock.try_lock_shared().unwrap();
+        read_lock.try_lock().unwrap_err();
+
+        let write_lock = open_lock_file(&locks_path.join("storage-write")).unwrap();
+        write_lock.try_lock_shared().unwrap_err();
+        write_lock.try_lock().unwrap_err();
+    }
+
+    #[test]
+    fn add_lock_conflicts_with_add_and_remove() {
+        let temp_dir = TempDir::new().unwrap();
+        let _storage_add = storage_add_in(&temp_dir).unwrap();
+
+        storage_add_in(&temp_dir).unwrap_err();
+        storage_remove_in(&temp_dir).unwrap_err();
+    }
+
+    #[test]
+    fn remove_lock_conflicts_with_every_mode() {
+        let temp_dir = TempDir::new().unwrap();
+        let _storage_remove = storage_remove_in(&temp_dir).unwrap();
 
         storage_in(&temp_dir).unwrap_err();
+        storage_add_in(&temp_dir).unwrap_err();
+        storage_remove_in(&temp_dir).unwrap_err();
+
+        let locks_path = temp_dir.path().join("storage").join("locks");
+        let read_lock = open_lock_file(&locks_path.join("storage-read")).unwrap();
+        read_lock.try_lock_shared().unwrap_err();
+        read_lock.try_lock().unwrap_err();
+
+        let write_lock = open_lock_file(&locks_path.join("storage-write")).unwrap();
+        write_lock.try_lock_shared().unwrap_err();
+        write_lock.try_lock().unwrap_err();
     }
 
     #[test]
@@ -1278,7 +1444,7 @@ pub(crate) mod tests {
     #[test]
     fn lock_layer_for_prune_does_not_truncate_existing_lock() {
         let temp_dir = TempDir::new().unwrap();
-        let storage_mutable = storage_mutable_in(&temp_dir).unwrap();
+        let storage_remove = storage_remove_in(&temp_dir).unwrap();
         let lock_path = temp_dir
             .path()
             .join("storage")
@@ -1288,7 +1454,7 @@ pub(crate) mod tests {
         ensure_parent_dir(&lock_path).unwrap();
         fs::write(&lock_path, b"existing layer lock contents").unwrap();
 
-        match storage_mutable.lock_layer_for_prune(&test_digest("layer")) {
+        match storage_remove.lock_layer_for_prune(&test_digest("layer")) {
             LayerLockResult::Acquired(_lock) => {}
             LayerLockResult::Failed => panic!("failed to acquire an unlocked layer lock"),
             LayerLockResult::Error(error) => {
@@ -1351,9 +1517,9 @@ pub(crate) mod tests {
         let Some(storage_parent) = env::var_os("PAKSTAK_FCNTL_LAYER_LOCK_TEST_STORAGE") else {
             return;
         };
-        let storage_mutable = storage_mutable_in(PathBuf::from(storage_parent)).unwrap();
+        let storage_remove = storage_remove_in(PathBuf::from(storage_parent)).unwrap();
 
-        match storage_mutable.lock_layer_for_prune(&test_digest("layer")) {
+        match storage_remove.lock_layer_for_prune(&test_digest("layer")) {
             LayerLockResult::Failed => {}
             LayerLockResult::Acquired(_) => panic!("prune unexpectedly acquired a locked layer"),
             LayerLockResult::Error(error) => {

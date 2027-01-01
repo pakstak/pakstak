@@ -1,9 +1,9 @@
 use crate::digest::Digest;
-use crate::storage::{LayerLockResult, StorageMutable};
+use crate::storage::{LayerLockResult, StorageRemove};
 use anyhow::Context as _;
 use std::collections::HashSet;
 
-pub fn prune(storage: &StorageMutable) -> anyhow::Result<()> {
+pub fn prune(storage: &StorageRemove) -> anyhow::Result<()> {
     let used_manifests = read_used_manifests(storage)?;
     let used_layers = read_used_layers(storage, &used_manifests)?;
 
@@ -19,7 +19,7 @@ pub fn prune(storage: &StorageMutable) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read_used_manifests(storage: &StorageMutable) -> anyhow::Result<HashSet<Digest>> {
+fn read_used_manifests(storage: &StorageRemove) -> anyhow::Result<HashSet<Digest>> {
     storage
         .read_containers()?
         .map(|container| {
@@ -37,7 +37,7 @@ fn read_used_manifests(storage: &StorageMutable) -> anyhow::Result<HashSet<Diges
 }
 
 fn read_used_layers(
-    storage: &StorageMutable,
+    storage: &StorageRemove,
     used_manifests: &HashSet<Digest>,
 ) -> anyhow::Result<HashSet<Digest>> {
     let mut used_layers = HashSet::new();
@@ -51,7 +51,7 @@ fn read_used_layers(
 }
 
 fn prune_manifests(
-    storage: &StorageMutable,
+    storage: &StorageRemove,
     used_manifests: &HashSet<Digest>,
 ) -> anyhow::Result<usize> {
     storage
@@ -70,7 +70,7 @@ fn prune_manifests(
         })
 }
 
-fn prune_layers(storage: &StorageMutable, used_layers: &HashSet<Digest>) -> anyhow::Result<usize> {
+fn prune_layers(storage: &StorageRemove, used_layers: &HashSet<Digest>) -> anyhow::Result<usize> {
     storage
         .read_layer_digests()?
         .try_fold(0, |removed, layer_digest| {
@@ -103,7 +103,7 @@ fn prune_layers(storage: &StorageMutable, used_layers: &HashSet<Digest>) -> anyh
         })
 }
 
-fn cleanup_layer_locks(storage: &StorageMutable) -> anyhow::Result<()> {
+fn cleanup_layer_locks(storage: &StorageRemove) -> anyhow::Result<()> {
     for layer_digest in storage.read_layer_lock_digests()? {
         let layer_digest = layer_digest.context("failed to read layer lock digest")?;
         if storage.get_layer_path(&layer_digest).is_some() {
@@ -139,7 +139,7 @@ fn cleanup_layer_locks(storage: &StorageMutable) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::digest::tests::test_digest;
-    use crate::storage::tests::storage_mutable_in;
+    use crate::storage::tests::storage_remove_in;
     use std::fs::{self, OpenOptions};
     use std::os::unix::io::AsRawFd;
     use std::path::PathBuf;
@@ -162,7 +162,7 @@ mod tests {
         ];
 
         let temp_dir = TempDir::new().unwrap();
-        let storage = storage_mutable_in(&temp_dir).unwrap();
+        let storage = storage_remove_in(&temp_dir).unwrap();
         let storage_path = temp_dir.path().join("storage");
         let container_path = storage_path.join("containers").join("active-container");
         let manifests_path = storage_path.join("manifests");
@@ -318,7 +318,7 @@ mod tests {
         let Some(storage_parent) = std::env::var_os(STORAGE_ENV) else {
             return;
         };
-        let storage = storage_mutable_in(PathBuf::from(storage_parent)).unwrap();
+        let storage = storage_remove_in(PathBuf::from(storage_parent)).unwrap();
 
         prune(&storage).unwrap();
     }

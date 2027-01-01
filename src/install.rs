@@ -1,11 +1,11 @@
 use crate::container::ContainerName;
 use crate::fetch::RegistryClient;
 use crate::reference::Reference;
-use crate::storage::StorageMutable;
+use crate::storage::StorageAdd;
 use anyhow::Context as _;
 
 pub fn install(
-    storage: &StorageMutable,
+    storage: &StorageAdd,
     container: &ContainerName,
     reference: &Reference,
 ) -> anyhow::Result<()> {
